@@ -46,6 +46,9 @@
 # CADA COPIA (/opt/fibraos-backups/<fecha>/, solo para root): db.sql.gz (volcado de la
 # base), .env, .env.traps y version.txt (versión de FibraOS y revisión de la base de la
 # que es: para restaurarla hay que instalar esa versión o una más nueva).
+# 🔴 Esas copias están en la MISMA máquina. La copia diaria FUERA de ella es otra cosa:
+# deploy/copias.sh, que este script deja programada al terminar bien (INSTALL.md).
+# Mientras corre la copia diaria, la actualización espera (hasta 30 min) a que termine.
 #
 # Flags:
 #   --dry-run     solo muestra qué versión se instalaría; no cambia nada
@@ -926,6 +929,37 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   trap - ERR; exit 0
 fi
 
+# ── 2d. Que no coincida con la copia diaria (deploy/copias.sh) ───────────────
+# `pg_dump` sujeta un ACCESS SHARE en todas las tablas mientras dura: la migración que
+# corre la API nueva al arrancar se quedaría esperando detrás y esta actualización se
+# daría por fallida. Mismo candado que copias.sh y restaurar.sh; se suelta al salir.
+# 🔴 En /run/fibraos (de root, 0700), no en /run/lock, donde escribe cualquiera: un
+# directorio o un fichero de candado que no son de root (o son enlaces) paran aquí.
+FIBRAOS_LOCK_BASE="${FIBRAOS_LOCK_BASE:-/run/fibraos/base.lock}"
+_lock_dir="$(dirname "$FIBRAOS_LOCK_BASE")"
+if ! command -v flock >/dev/null 2>&1; then
+  msg_info "AVISO: no hay «flock»: no puedo coordinarme con la copia diaria (paquete util-linux)."
+else
+  [[ -e "$_lock_dir" || -L "$_lock_dir" ]] || ( umask 077 && mkdir -m 0700 "$_lock_dir" ) 2>/dev/null || true
+  if [[ -L "$_lock_dir" || ! -d "$_lock_dir" || "$(stat -c %u "$_lock_dir" 2>/dev/null)" != "$(id -u)" ]] \
+     || (( (8#$(stat -c %a "$_lock_dir" 2>/dev/null || echo 777) & 8#022) != 0 )) \
+     || [[ -L "$FIBRAOS_LOCK_BASE" ]] \
+     || { [[ -e "$FIBRAOS_LOCK_BASE" ]] && [[ ! -f "$FIBRAOS_LOCK_BASE" || "$(stat -c %u "$FIBRAOS_LOCK_BASE" 2>/dev/null)" != "$(id -u)" ]]; } \
+     || ! { exec 9>>"$FIBRAOS_LOCK_BASE"; } 2>/dev/null; then
+    msg_err "El candado $FIBRAOS_LOCK_BASE no es de fiar (¿un enlace, o de otro usuario?). Tu instalación"
+    msg_err "NO se ha tocado. Míralo con: ls -la $_lock_dir"
+    trap - ERR; exit 1
+  fi
+  if ! flock -n 9; then
+    msg_info "La copia diaria de la base está en marcha: espero a que termine (como mucho 30 min)…"
+    if ! flock -w 1800 9; then
+      msg_err "La copia diaria sigue en marcha tras 30 min. Tu instalación NO se ha tocado:"
+      msg_err "vuelve a lanzar la actualización más tarde (míralo con: systemctl status fibraos-copias)."
+      trap - ERR; exit 1
+    fi
+  fi
+fi
+
 # ── 3. Backup (antes de tocar nada) ──────────────────────────────────────────
 # Una copia que falla se BORRA entera (también su copia del .env) y no cuenta entre las
 # que se conservan: antes quedaba una carpeta con el .env y sin base, y como la rotación
@@ -1144,6 +1178,16 @@ trap - ERR
 # ── 7b. Imágenes que esta actualización dejó sin usar ───────────────────────
 # Después de quitar la trampa: un fallo aquí no puede deshacer una actualización buena.
 _limpiar_imagenes_viejas "$IMAGENES_ANTES" || true
+
+# ── 7c. Copia diaria fuera de la máquina (deploy/copias.sh) ─────────────────
+# Las instalaciones que ya existían no vuelven a pasar por el instalador: aquí se programa
+# (o se rehace, si cambió) su temporizador. Después de la trampa ERR, como 7b: un fallo
+# aquí se dice, pero no deshace una actualización buena. Una versión sin copias.sh
+# (REF= a una antigua) no tiene nada que programar.
+if [[ -f "$APP_DIR/deploy/copias.sh" ]]; then
+  ( export APP_DIR; bash "$APP_DIR/deploy/copias.sh" --instalar ) \
+    || msg_err "No pude programar la copia diaria: lánzalo a mano con  bash $APP_DIR/deploy/copias.sh --instalar"
+fi
 
 line
 msg_ok "FibraOS actualizado: ${CUR_VER}  →  ${NEW_SHORT}"

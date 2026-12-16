@@ -144,7 +144,8 @@ pct exec <CTID> -- bash -c "$(curl -fsSL https://raw.githubusercontent.com/maver
 4. **Backup**: `pg_dump` de la base + copia de `.env`, `.env.traps` y `version.txt` (qué
    versión de FibraOS y qué revisión de la base) en `/opt/fibraos-backups/`. Si el volcado
    falla, te enseña por qué y **borra esa copia entera**: una copia sin volcado terminado no
-   cuenta. Conserva las 5 últimas **completas**. 🔴 Están en la misma máquina: cópialas fuera.
+   cuenta. Conserva las 5 últimas **completas**. Están en la misma máquina: son para volver
+   atrás de una actualización, no para perder el servidor (para eso, la copia diaria de abajo).
 5. Descarga el código nuevo con el mismo token de solo lectura.
 6. **Conserva `.env` y `.env.traps` intactos** y la base de datos.
 7. Comprueba que tu Docker Compose carga el fichero de la versión nueva; si no, para
@@ -158,6 +159,32 @@ pct exec <CTID> -- bash -c "$(curl -fsSL https://raw.githubusercontent.com/maver
    backup; eso lo decides tú).
 
 Si ya estás en la última versión, lo dice y solo completa `.env.traps` si le faltaba algo.
+
+### Copia diaria fuera de la máquina
+
+`install.sh` y `update.sh` dejan programada una **copia diaria de la base** (temporizador
+`fibraos-copias`, de madrugada). Es un `pg_dump` comprobado (se lee entero antes de darla
+por buena, con su sha256 y un manifiesto), **sin `.env`** ni secretos, y rota sola: las 7
+últimas noches y una por semana de las 4 anteriores.
+
+🔴 **Solo funciona cuando le dices adónde copiar.** Monta un NAS o un disco **distinto** del
+de FibraOS (en Proxmox, un `mp0` del contenedor) y ponlo en el `.env`:
+
+```bash
+FIBRAOS_COPIAS_DESTINO=/mnt/copias-fibraos
+```
+
+Hasta entonces el temporizador falla cada noche con `sin_destino`, a propósito, para que no
+parezca que hay copias. La carpeta destino no la crea nunca, tiene que ser de root y nadie más
+puede escribir en ella. Para perder el servidor y volver: `deploy/restaurar.sh` en una
+máquina nueva, con `--ensayo` para probarlo sin tocar las OLTs. Detalle completo (montaje NFS/SMB,
+qué hacer con cada aviso y la llave de las credenciales) en `/opt/fibraos/INSTALL.md`,
+secciones *Copias de seguridad fuera de la máquina* y *Restaurar en una máquina nueva*.
+
+```bash
+pct exec <CTID> -- systemctl status fibraos-copias.timer      # cuándo toca la siguiente
+pct exec <CTID> -- journalctl -u fibraos-copias -n 30          # qué pasó la última vez
+```
 
 > ⚠️ La primera actualización con el receptor de avisos **reinicia una vez el contenedor
 > de la base** (entra en su red propia). `update.sh` lo avisa justo antes. Unos segundos;

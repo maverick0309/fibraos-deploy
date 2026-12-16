@@ -511,6 +511,15 @@ if [[ "$_rc" -ne 0 ]]; then
   exit 42
 fi
 
+# Copia diaria de la base: se programa ya, ENCENDIDA y sin destino (el destino lo elige el
+# ISP: su NAS o su disco). Cada noche sin destino queda registrado que no hubo copia, en
+# vez de no decir nada. Un fallo aquí no tumba la instalación: se avisa.
+echo "[CT] Programando la copia diaria de la base (falta elegir el destino)…"
+if [[ -f deploy/copias.sh ]]; then
+  APP_DIR=/opt/fibraos bash deploy/copias.sh --instalar \
+    || echo "[CT] AVISO: no pude programar la copia diaria; luego: bash /opt/fibraos/deploy/copias.sh --instalar"
+fi
+
 echo "[CT] OK"
 PROVISION_EOF
 
@@ -575,4 +584,10 @@ echo -e "        por primera vez, FibraOS pedirá configurar una app de autentic
 echo -e "        (Google Authenticator, Aegis…) y dará 10 códigos de respaldo: guárdalos."
 echo -e "  ${YW}Reloj:${CL} los códigos dependen de la hora. En un LXC la pone este host:"
 echo -e "        sincronízalo por NTP (${BL}timedatectl${CL} → «System clock synchronized: yes»)."
+echo
+echo -e "  ${RD}Copias:${CL} la copia diaria de la base está programada, pero SIN DESTINO: hasta"
+echo -e "        que elijas dónde van (un NAS o un disco, fuera de este servidor) NO se hace"
+echo -e "        ninguna. Y guarda aparte el .env y el .env.traps: sin ellos una copia no"
+echo -e "        devuelve las contraseñas de tus equipos. Cómo: INSTALL.md, «Copias de"
+echo -e "        seguridad fuera de la máquina»."
 line
