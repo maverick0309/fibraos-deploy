@@ -55,6 +55,8 @@ El script pregunta lo mínimo:
 | **Bridge de red** | El bridge de Proxmox de tu red (ej `vmbr0`). Muestra los disponibles. |
 | **DHCP o IP estática** | `1` DHCP (si el bridge tiene servidor DHCP) · `2` IP estática. |
 | **IP / Gateway** (si estática) | Ej: `192.168.1.50/24` y gateway `192.168.1.1`. |
+| **Nombre de tu ISP** | Enter = «Mi ISP». |
+| **Email del administrador** | Es tu usuario para entrar, y FibraOS lo usa para avisarte de cambios de seguridad de tu cuenta (si configuras el SMTP): ponlo real si puedes. Enter = `admin@<slug>.local`. Se comprueba antes de crear nada. |
 
 El resto (2 vCPU / 4 GB RAM / 20 GB disco, nombre `FibraOS`) tiene valores por
 defecto. El script:
@@ -62,9 +64,13 @@ defecto. El script:
 1. Valida el token.
 2. Crea el LXC (con Docker habilitado — `nesting=1`).
 3. Instala Docker, descarga FibraOS, genera secretos frescos y levanta el stack.
-4. Crea un **ISP demo + usuario admin** y **te imprime la URL y la contraseña**.
+4. Crea **tu ISP + usuario admin** y **te imprime la URL, el email, la contraseña y la
+   versión instalada**.
 
-Si algo falla, **borra el contenedor a medias** para que puedas reintentar limpio.
+Si no consigue crear el administrador, **lo dice y sale con error, sin enseñar ninguna
+credencial** (no habría ninguna que sirva). El contenedor se conserva, con FibraOS
+arrancado, y el mensaje da el comando para crear el admin a mano o para descartarlo.
+Cualquier otro fallo **borra el contenedor a medias** para que puedas reintentar limpio.
 
 ---
 
@@ -103,8 +109,8 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/maverick0309/fibraos-dep
 | `NET_MODE` | *(pregunta)* | `dhcp` o `static`. |
 | `IP_CIDR` / `GATEWAY` | — | Para `static`: IP/máscara + gateway. |
 | `STORAGE` / `TEMPLATE_STORAGE` | `local-lvm` / `local` | Disco / plantillas. |
-| `ISP_NAME` / `ISP_SLUG` | `Demo ISP` / `demo` | ISP que se crea. |
-| `ADMIN_EMAIL` / `ADMIN_PASSWORD` / `ADMIN_NAME` | `admin@demo.local` / *(aleatoria)* / `Admin` | Usuario admin. |
+| `ISP_NAME` / `ISP_SLUG` | *(pregunta; Enter = `Mi ISP`)* / *(sale del nombre)* | ISP que se crea. |
+| `ADMIN_EMAIL` / `ADMIN_PASSWORD` / `ADMIN_NAME` | *(pregunta; Enter = `admin@<slug>.local`)* / *(aleatoria)* / `Admin` | Usuario admin. La contraseña viaja por la entrada estándar del proceso que la usa, nunca pegada en un comando. |
 
 ---
 
@@ -133,14 +139,19 @@ pct exec <CTID> -- bash -c "$(curl -fsSL https://raw.githubusercontent.com/maver
 2. Asegura **`.env.traps`**: lo crea si falta, o le añade **solo** la variable que le
    falte. Una `TRAPS_KEY` que ya existe no se toca nunca. Lo hace también si ya estás en
    la última versión (y entonces recrea la API para que lo lea).
-3. **Backup**: `pg_dump` de la base + copia de `.env` y `.env.traps` en
-   `/opt/fibraos-backups/` (conserva los últimos 5).
-4. Descarga el código nuevo con el mismo token de solo lectura.
-5. **Conserva `.env` y `.env.traps` intactos** y la base de datos.
-6. Comprueba que tu Docker Compose carga el fichero de la versión nueva; si no, para
+3. Comprueba que **hay sitio en disco** para la copia y la imagen nueva; si no, para sin
+   tocar nada y te dice cuánto falta.
+4. **Backup**: `pg_dump` de la base + copia de `.env`, `.env.traps` y `version.txt` (qué
+   versión de FibraOS y qué revisión de la base) en `/opt/fibraos-backups/`. Si el volcado
+   falla, te enseña por qué y **borra esa copia entera**: una copia sin volcado terminado no
+   cuenta. Conserva las 5 últimas **completas**. 🔴 Están en la misma máquina: cópialas fuera.
+5. Descarga el código nuevo con el mismo token de solo lectura.
+6. **Conserva `.env` y `.env.traps` intactos** y la base de datos.
+7. Comprueba que tu Docker Compose carga el fichero de la versión nueva; si no, para
    **sin haber cambiado nada**.
-7. `docker compose up -d --build` y espera a que la API responda.
-8. **Si el arranque falla:** si la base no llegó a migrarse, vuelve al código anterior y
+8. `docker compose up -d --build` y espera a que la API responda. Después borra las
+   imágenes viejas de FibraOS para que el disco no se llene versión a versión.
+9. **Si el arranque falla:** si la base no llegó a migrarse, vuelve al código anterior y
    **comprueba** que la API responde. Si la base ya se migró, el código anterior no
    arrancaría contra ella: se queda la versión nueva, te dice cómo ver por qué falla y te
    da los comandos para volver atrás a mano (restaurar la base borra lo escrito desde el

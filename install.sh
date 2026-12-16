@@ -26,9 +26,18 @@
 #   DISK_GB RAM_MB CORES   recursos (def: 20 / 4096 / 2)
 #   BRIDGE STORAGE TEMPLATE_STORAGE   red/almacenamiento (def: vmbr0 / local-lvm / local)
 #   NET_MODE        dhcp | static (si vacío y hay TTY, se pregunta)
-#   IP_CIDR         ej: 192.168.1.50/24  (solo modo static)
-#   GATEWAY         ej: 192.168.1.1      (solo modo static)
-#   ISP_NAME ISP_SLUG ADMIN_EMAIL ADMIN_PASSWORD ADMIN_NAME   datos del ISP
+#   IP_CIDR         ej: 192.0.2.50/24  (solo modo static)
+#   GATEWAY         ej: 192.0.2.1      (solo modo static)
+#   ISP_NAME        nombre de tu ISP (si vacío y hay TTY, se pregunta; def: Mi ISP)
+#   ADMIN_EMAIL     email del administrador, con el que entras (si vacío y hay TTY,
+#                   se pregunta; def: admin@<slug>.local)
+#   ISP_SLUG        identificador corto del ISP (def: sale del nombre)
+#   ADMIN_PASSWORD  contraseña del admin, 8+ caracteres (def: una aleatoria)
+#   ADMIN_NAME      nombre visible del admin (def: Admin)
+#
+# Nada de esto puede contener saltos de línea. Comillas, $, `, \ y & sí valen: los datos
+# viajan al contenedor por la entrada estándar, nunca dentro del texto de un script, y la
+# contraseña no aparece en `ps` ni en el historial.
 # ==============================================================================
 set -Eeuo pipefail
 
@@ -47,9 +56,10 @@ TEMPLATE_STORAGE="${TEMPLATE_STORAGE:-local}"
 NET_MODE="${NET_MODE:-}"
 IP_CIDR="${IP_CIDR:-}"
 GATEWAY="${GATEWAY:-}"
-ISP_NAME="${ISP_NAME:-Demo ISP}"
-ISP_SLUG="${ISP_SLUG:-demo}"
-ADMIN_EMAIL="${ADMIN_EMAIL:-admin@demo.local}"
+# Vacíos = se preguntan (con TTY) o se rellenan con un valor por defecto (sin TTY).
+ISP_NAME="${ISP_NAME:-}"
+ISP_SLUG="${ISP_SLUG:-}"
+ADMIN_EMAIL="${ADMIN_EMAIL:-}"
 ADMIN_NAME="${ADMIN_NAME:-Admin}"
 ADMIN_PASSWORD="${ADMIN_PASSWORD:-}"
 FIBRAOS_TOKEN="${FIBRAOS_TOKEN:-}"
@@ -65,6 +75,96 @@ msg_info() { echo -e " ${YW}▶${CL} $*"; }
 msg_ok()   { echo -e " ${GN}✔${CL} $*"; }
 msg_err()  { echo -e " ${RD}✘${CL} $*" >&2; }
 line()     { echo -e "${BL}------------------------------------------------------------${CL}"; }
+
+# ── Datos del ISP: validación (sin tocar nada) ───────────────────────────────
+# (tests/test_instalador_primer_dia.py ejecuta este bloque suelto, sin Proxmox)
+
+# La MISMA forma de dirección que acepta el correo del producto (api/services/correo.py,
+# `_DIRECCION`) y que vuelve a comprobar scripts/bootstrap_isp.py.
+_RE_EMAIL='^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(\.[A-Za-z0-9-]{1,63})+$'
+_RE_SLUG='^[a-z0-9][a-z0-9-]{0,49}$'
+
+_recortar() {   # quita espacios al principio y al final
+  local v="$1"
+  v="${v#"${v%%[![:space:]]*}"}"
+  v="${v%"${v##*[![:space:]]}"}"
+  printf '%s' "$v"
+}
+
+_texto_valido() {   # $1 = texto, $2 = máximo. Una línea, sin caracteres de control
+  [[ -n "$1" && ${#1} -le $2 && "$1" != *[[:cntrl:]]* ]]
+}
+
+_email_valido() { [[ ${#1} -le 255 && "$1" =~ $_RE_EMAIL ]]; }
+
+_slug_valido() { [[ "$1" =~ $_RE_SLUG ]]; }
+
+_clave_valida() { [[ ${#1} -ge 8 && "$1" != *$'\n'* && "$1" != *$'\r'* ]]; }
+
+_slug_de() {   # «Red Norte, S.A.» → «red-norte-s-a». Nunca vacío (acentos: según iconv/locale).
+  local s
+  s="$(printf '%s' "$1" | iconv -f UTF-8 -t ASCII//TRANSLIT 2>/dev/null)" || s="$1"
+  s="${s,,}"
+  s="$(printf '%s' "$s" | tr -cs 'a-z0-9' '-')"
+  s="${s#-}"; s="${s:0:50}"; s="${s%-}"
+  printf '%s' "${s:-isp}"
+}
+
+# Rellena ISP_NAME, ISP_SLUG y ADMIN_EMAIL: pregunta lo que no vino del entorno si hay
+# TTY ($1 = 1), y si no usa los valores por defecto. 0 si todo vale; 1 (y lo dice) si no.
+_datos_del_isp() {
+  local tty="${1:-0}" v
+  if [[ -z "$ISP_NAME" && "$tty" -eq 1 ]]; then
+    while :; do
+      read -rp " $(echo -e "${YW}▶${CL}") Nombre de tu ISP (como lo verán tus usuarios) [Mi ISP]: " v
+      v="$(_recortar "${v:-Mi ISP}")"
+      _texto_valido "$v" 100 && { ISP_NAME="$v"; break; }
+      msg_err "El nombre tiene que tener entre 1 y 100 caracteres, en una sola línea."
+    done
+  fi
+  ISP_NAME="$(_recortar "${ISP_NAME:-Mi ISP}")"
+  if ! _texto_valido "$ISP_NAME" 100; then
+    msg_err "ISP_NAME no vale: entre 1 y 100 caracteres, en una sola línea."
+    return 1
+  fi
+  [[ -n "$ISP_SLUG" ]] || ISP_SLUG="$(_slug_de "$ISP_NAME")"
+  if ! _slug_valido "$ISP_SLUG"; then
+    msg_err "ISP_SLUG=«${ISP_SLUG}» no vale: minúsculas, números y guiones (hasta 50)."
+    return 1
+  fi
+  if [[ -z "$ADMIN_EMAIL" && "$tty" -eq 1 ]]; then
+    echo -e " ${BL}El email del administrador es el usuario con el que entrarás. FibraOS también lo${CL}"
+    echo -e " ${BL}usa para avisarte (por ejemplo, si alguien te restablece el segundo factor).${CL}"
+    while :; do
+      read -rp " $(echo -e "${YW}▶${CL}") Email del administrador [admin@${ISP_SLUG}.local]: " v
+      v="$(_recortar "${v:-admin@${ISP_SLUG}.local}")"
+      v="${v,,}"
+      _email_valido "$v" && { ADMIN_EMAIL="$v"; break; }
+      msg_err "Ese email no vale: forma nombre@dominio.tld, sin espacios."
+    done
+  fi
+  ADMIN_EMAIL="$(_recortar "${ADMIN_EMAIL:-admin@${ISP_SLUG}.local}")"
+  ADMIN_EMAIL="${ADMIN_EMAIL,,}"   # bootstrap_isp.py lo guarda en minúsculas
+  if ! _email_valido "$ADMIN_EMAIL"; then
+    msg_err "ADMIN_EMAIL=«${ADMIN_EMAIL}» no es un email válido (nombre@dominio.tld)."
+    return 1
+  fi
+  ADMIN_NAME="$(_recortar "${ADMIN_NAME:-Admin}")"
+  if ! _texto_valido "$ADMIN_NAME" 100; then
+    msg_err "ADMIN_NAME no vale: entre 1 y 100 caracteres, en una sola línea."
+    return 1
+  fi
+  if [[ -n "$ADMIN_PASSWORD" ]] && ! _clave_valida "$ADMIN_PASSWORD"; then
+    msg_err "ADMIN_PASSWORD tiene que tener al menos 8 caracteres y ningún salto de línea."
+    return 1
+  fi
+  return 0
+}
+
+# Cada dato viaja al contenedor como UNA línea en base64: así ninguna comilla, `$`, `\`,
+# acento o `&` puede cambiar el script que lo recibe, y nada queda en `ps` ni en disco.
+_linea_b64() { printf '%s' "$1" | base64 -w0; printf '\n'; }
+# ── fin de la validación de los datos del ISP
 
 CREATED_CTID=""
 SUCCESS=0
@@ -155,6 +255,39 @@ if [[ "$http" != "200" ]]; then
 fi
 msg_ok "Token válido."
 
+# ── Qué versión se instala ───────────────────────────────────────────────────
+# Se resuelve el commit EXACTO y se descarga ese, no «lo que haya en ${REF} dentro de un
+# rato». Con él se escribe .fibraos-version, igual que update.sh (los 8 primeros
+# caracteres del SHA): así /api/version la dice desde el primer día, y el primer
+# update.sh compara contra ella en vez de contra «desconocida».
+NEW_SHA=""
+_api_tmp="$(mktemp)"
+_http_sha="$(curl -sS -o "$_api_tmp" -w '%{http_code}' \
+  -H "Authorization: Bearer ${FIBRAOS_TOKEN}" \
+  -H "Accept: application/vnd.github+json" \
+  "https://api.github.com/repos/${REPO}/commits/${REF}" 2>/dev/null)" || true
+if [[ "$_http_sha" == "200" ]]; then
+  NEW_SHA="$(sed -n 's/^[[:space:]]*"sha"[[:space:]]*:[[:space:]]*"\([a-f0-9]\{7,\}\)".*/\1/p' "$_api_tmp" \
+             | sed -n '1p')" || NEW_SHA=""
+fi
+rm -f "$_api_tmp"
+if [[ -n "$NEW_SHA" ]]; then
+  VERSION_CORTA="${NEW_SHA:0:8}"
+  TARBALL_REF="$NEW_SHA"
+  msg_ok "Versión a instalar: ${VERSION_CORTA} (${REPO}@${REF})"
+else
+  VERSION_CORTA=""
+  TARBALL_REF="$REF"
+  msg_err "AVISO: no pude saber qué commit es ${REF} (HTTP ${_http_sha:-000}). Sigo con ${REF},"
+  msg_err "       pero /api/version dirá «desconocida» hasta la primera actualización."
+fi
+
+# ── Datos del ISP ─────────────────────────────────────────────────────────────
+# ANTES de crear el contenedor: un dato que no vale para aquí, no a mitad de instalación.
+_hay_tty=0; [[ -t 0 ]] && _hay_tty=1
+_datos_del_isp "$_hay_tty" || exit 1
+msg_ok "ISP: ${ISP_NAME} (${ISP_SLUG})  ·  administrador: ${ADMIN_EMAIL}"
+
 [[ -n "$ADMIN_PASSWORD" ]] || ADMIN_PASSWORD="$(openssl rand -base64 12 | tr -d '/+=' | cut -c1-14)"
 [[ -n "$CTID" ]] || CTID="$(pvesh get /cluster/nextid)"
 
@@ -183,12 +316,12 @@ fi
 
 if [[ "$NET_MODE" == "static" ]]; then
   if [[ -z "$IP_CIDR" && -t 0 ]]; then
-    read -rp " $(echo -e "${YW}▶${CL}") IP con máscara (ej 192.168.1.50/24): " IP_CIDR
+    read -rp " $(echo -e "${YW}▶${CL}") IP con máscara (ej 192.0.2.50/24): " IP_CIDR
   fi
   if [[ -z "$GATEWAY" && -t 0 ]]; then
-    read -rp " $(echo -e "${YW}▶${CL}") Gateway (ej 192.168.1.1): " GATEWAY
+    read -rp " $(echo -e "${YW}▶${CL}") Gateway (ej 192.0.2.1): " GATEWAY
   fi
-  [[ "$IP_CIDR" == */* ]] || { msg_err "IP estática inválida: usa formato IP/máscara, ej 192.168.1.50/24"; exit 1; }
+  [[ "$IP_CIDR" == */* ]] || { msg_err "IP estática inválida: usa formato IP/máscara, ej 192.0.2.50/24"; exit 1; }
   [[ -n "$GATEWAY" ]]     || { msg_err "Falta el gateway para la IP estática."; exit 1; }
   NET0="name=eth0,bridge=${BRIDGE},ip=${IP_CIDR},gw=${GATEWAY}"
 else
@@ -225,7 +358,7 @@ CREATED_CTID="$CTID"
 
 # ── Config extra para Docker en LXC (según versión PVE) ──────────────────────
 msg_info "Aplicando config LXC para Docker (PVE ${PVE_MAJOR})…"
-printf '%s\n' "$LXC_EXTRA_CONF" >> /etc/pve/lxc/${CTID}.conf
+printf '%s\n' "$LXC_EXTRA_CONF" >> "/etc/pve/lxc/${CTID}.conf"
 msg_ok "Config LXC aplicada."
 
 pct start "$CTID" >/dev/null
@@ -245,22 +378,32 @@ else
   done
   if [[ -z "$IP" ]]; then
     msg_err "El contenedor no obtuvo IP por DHCP en el bridge ${BRIDGE}."
-    msg_err "Reintenta con: NET_MODE=static IP_CIDR=192.168.X.Y/24 GATEWAY=192.168.X.1"
+    msg_err "Reintenta con: NET_MODE=static IP_CIDR=<IP>/24 GATEWAY=<gateway>  (ej 192.0.2.50/24 y 192.0.2.1)"
     exit 1
   fi
   msg_ok "IP del contenedor: $IP"
 fi
 
 # ── Script de aprovisionamiento dentro del contenedor ────────────────────────
-# El token llega por stdin (nunca aparece en 'ps' ni se escribe a disco).
+# 🔴 El script NO lleva ningún dato dentro: es texto fijo. Antes se le pegaban el nombre
+# del ISP, el email y la contraseña sustituyendo marcas en el texto, y una contraseña con
+# `"`, `$`, `` ` `` o `\` rompía las comillas del script generado (y en bash 5.2, un `&`
+# en el valor se convertía en la marca sustituida). Además la contraseña quedaba escrita
+# en /root/fibraos-provision.sh y pasaba como argumento a `docker compose exec` (visible
+# en `ps`).
+# Ahora TODOS los datos llegan por la entrada estándar, uno por línea y en base64 (orden
+# fijo, ver `_linea_b64` más abajo), y la contraseña llega a bootstrap_isp.py también por
+# su entrada estándar. Nada sensible toca el disco ni el argv.
 read -r -d '' PROVISION <<'PROVISION_EOF' || true
 set -Eeuo pipefail
-read -r FIBRAOS_TOKEN
+_campo() { local l=""; IFS= read -r l || true; printf '%s' "$l" | base64 -d; }
+FIBRAOS_TOKEN="$(_campo)"; REPO="$(_campo)"; TARBALL_REF="$(_campo)"; VERSION_CORTA="$(_campo)"
+USE_FUSE_OVERLAYFS="$(_campo)"
+ISP_NAME="$(_campo)"; ISP_SLUG="$(_campo)"; ADMIN_EMAIL="$(_campo)"; ADMIN_PASSWORD="$(_campo)"
+ADMIN_NAME="$(_campo)"
+[[ -n "$FIBRAOS_TOKEN" && -n "$REPO" && -n "$TARBALL_REF" && -n "$ADMIN_PASSWORD" ]] || {
+  echo "[CT] No llegaron los datos de la instalación por la entrada estándar."; exit 1; }
 export DEBIAN_FRONTEND=noninteractive
-REPO="__REPO__"; REF="__REF__"
-ISP_NAME="__ISP_NAME__"; ISP_SLUG="__ISP_SLUG__"
-ADMIN_EMAIL="__ADMIN_EMAIL__"; ADMIN_PASSWORD="__ADMIN_PASSWORD__"; ADMIN_NAME="__ADMIN_NAME__"
-USE_FUSE_OVERLAYFS="__USE_FUSE_OVERLAYFS__"
 
 echo "[CT] Instalando dependencias base…"
 apt-get update -qq
@@ -296,11 +439,16 @@ echo "[CT] Descargando FibraOS…"
 mkdir -p /opt/fibraos
 curl -fsSL -H "Authorization: Bearer ${FIBRAOS_TOKEN}" \
      -H "Accept: application/vnd.github+json" \
-     "https://api.github.com/repos/${REPO}/tarball/${REF}" -o /tmp/fibraos.tgz
+     "https://api.github.com/repos/${REPO}/tarball/${TARBALL_REF}" -o /tmp/fibraos.tgz
 tar xzf /tmp/fibraos.tgz -C /opt/fibraos --strip-components=1
 rm -f /tmp/fibraos.tgz
 unset FIBRAOS_TOKEN
 cd /opt/fibraos
+# Misma forma que la escribe update.sh (8 caracteres del SHA y salto de línea), y ANTES del
+# build: el `COPY . .` del Dockerfile la mete en la imagen y api/version.py la lee de ahí.
+if [[ -n "$VERSION_CORTA" ]]; then
+  printf '%s\n' "$VERSION_CORTA" > .fibraos-version
+fi
 
 echo "[CT] Generando .env…"
 PGPASS="$(openssl rand -hex 16)"
@@ -334,29 +482,74 @@ curl -sf http://localhost/api/health >/dev/null 2>&1 || {
   exit 1
 }
 
-echo "[CT] Creando ISP demo + usuario admin…"
-docker compose -f docker-compose.prod.yml exec -T api \
-  python scripts/bootstrap_isp.py \
-    --isp-name "${ISP_NAME}" --slug "${ISP_SLUG}" \
-    --admin-email "${ADMIN_EMAIL}" --admin-password "${ADMIN_PASSWORD}" \
-    --admin-name "${ADMIN_NAME}" || echo "[CT] (bootstrap: ISP quizá ya existía, se ignora)"
+echo "[CT] Creando el ISP y su usuario administrador…"
+# La contraseña entra por la entrada estándar de bootstrap_isp.py (`printf` es interno de
+# bash: no crea proceso, no sale en `ps`). --falla-si-existe: si ese email ya tuviera
+# usuario, su contraseña NO sería la que se va a enseñar al final.
+# 🔴 Un fallo aquí NO se traga: sale con 42 y el instalador lo dice sin enseñar credenciales.
+_rc=0
+if grep -q -- '--admin-password-stdin' scripts/bootstrap_isp.py 2>/dev/null; then
+  printf '%s\n' "$ADMIN_PASSWORD" | docker compose -f docker-compose.prod.yml exec -T api \
+    python scripts/bootstrap_isp.py \
+      --isp-name "$ISP_NAME" --slug "$ISP_SLUG" \
+      --admin-email "$ADMIN_EMAIL" --admin-name "$ADMIN_NAME" \
+      --admin-password-stdin --falla-si-existe || _rc=$?
+else
+  # Una versión de FibraOS anterior (REF=…) trae un bootstrap_isp.py sin entrada estándar:
+  # la contraseña va como argumento (bien entrecomillada, pero visible en `ps` mientras
+  # dura). En un contenedor recién creado ese email no puede existir todavía.
+  echo "[CT] Esta versión de FibraOS no acepta la contraseña por la entrada estándar: va como argumento."
+  docker compose -f docker-compose.prod.yml exec -T api \
+    python scripts/bootstrap_isp.py \
+      --isp-name "$ISP_NAME" --slug "$ISP_SLUG" \
+      --admin-email "$ADMIN_EMAIL" --admin-name "$ADMIN_NAME" \
+      --admin-password "$ADMIN_PASSWORD" </dev/null || _rc=$?
+fi
+unset ADMIN_PASSWORD
+if [[ "$_rc" -ne 0 ]]; then
+  echo "[CT] bootstrap_isp.py falló (código ${_rc}): no se creó el administrador."
+  exit 42
+fi
 
 echo "[CT] OK"
 PROVISION_EOF
 
-PROVISION="${PROVISION//__REPO__/$REPO}"
-PROVISION="${PROVISION//__REF__/$REF}"
-PROVISION="${PROVISION//__ISP_NAME__/$ISP_NAME}"
-PROVISION="${PROVISION//__ISP_SLUG__/$ISP_SLUG}"
-PROVISION="${PROVISION//__ADMIN_EMAIL__/$ADMIN_EMAIL}"
-PROVISION="${PROVISION//__ADMIN_PASSWORD__/$ADMIN_PASSWORD}"
-PROVISION="${PROVISION//__ADMIN_NAME__/$ADMIN_NAME}"
-PROVISION="${PROVISION//__USE_FUSE_OVERLAYFS__/$USE_FUSE_OVERLAYFS}"
-
 msg_info "Aprovisionando FibraOS dentro del contenedor (PVE ${PVE_MAJOR})…"
 printf '%s' "$PROVISION" | pct exec "$CTID" -- bash -c 'cat > /root/fibraos-provision.sh'
-printf '%s\n' "$FIBRAOS_TOKEN" | pct exec "$CTID" -- bash /root/fibraos-provision.sh
-pct exec "$CTID" -- rm -f /root/fibraos-provision.sh
+PROV_RC=0
+{ _linea_b64 "$FIBRAOS_TOKEN"; _linea_b64 "$REPO"; _linea_b64 "$TARBALL_REF"
+  _linea_b64 "$VERSION_CORTA"; _linea_b64 "$USE_FUSE_OVERLAYFS"
+  _linea_b64 "$ISP_NAME"; _linea_b64 "$ISP_SLUG"; _linea_b64 "$ADMIN_EMAIL"
+  _linea_b64 "$ADMIN_PASSWORD"; _linea_b64 "$ADMIN_NAME"
+} | pct exec "$CTID" -- bash /root/fibraos-provision.sh || PROV_RC=$?
+pct exec "$CTID" -- rm -f /root/fibraos-provision.sh 2>/dev/null || true
+
+if [[ "$PROV_RC" -eq 42 ]]; then
+  # El stack está arriba y sano; lo que falta es el administrador. Se CONSERVA el
+  # contenedor (destruirlo se llevaría el diagnóstico) y no se enseña ninguna credencial:
+  # no hay ninguna que sirva.
+  CREATED_CTID=""
+  line
+  msg_err "FibraOS se instaló y arranca en el contenedor ${CTID}, pero NO se pudo crear el"
+  msg_err "usuario administrador: ahora mismo NO hay ningún usuario con el que entrar."
+  msg_err "El motivo está justo encima («bootstrap_isp.py falló…» y la línea ERROR anterior)."
+  echo
+  printf '%s\n' \
+    "  Para crearlo a mano (la contraseña se teclea sin verse y no queda en el historial):" \
+    "    pct enter ${CTID}" \
+    "    cd /opt/fibraos && read -rsp 'Contraseña (8+): ' C && echo && \\" \
+    "      printf '%s\\n' \"\$C\" | docker compose -f docker-compose.prod.yml exec -T api \\" \
+    "      python scripts/bootstrap_isp.py --isp-name $(printf '%q' "$ISP_NAME") --slug ${ISP_SLUG} \\" \
+    "        --admin-email admin@tu-isp.example --admin-password-stdin; unset C" \
+    "" \
+    "  O descarta este contenedor y vuelve a lanzar el instalador:" \
+    "    pct stop ${CTID} && pct destroy ${CTID}"
+  line
+  exit 1
+elif [[ "$PROV_RC" -ne 0 ]]; then
+  msg_err "El aprovisionamiento dentro del contenedor falló (código ${PROV_RC})."
+  exit "$PROV_RC"
+fi
 msg_ok "FibraOS aprovisionado."
 
 # ── Resumen ───────────────────────────────────────────────────────────────────
@@ -368,6 +561,7 @@ echo -e "  ${BL}URL:${CL}          http://${IP}/"
 echo -e "  ${BL}Admin:${CL}        ${ADMIN_EMAIL}"
 echo -e "  ${BL}Password:${CL}     ${ADMIN_PASSWORD}"
 echo -e "  ${BL}ISP:${CL}          ${ISP_NAME} (${ISP_SLUG})"
+echo -e "  ${BL}Versión:${CL}      ${VERSION_CORTA:-desconocida}"
 echo
 echo -e "  ${BL}.env:${CL}         /opt/fibraos/.env  (dentro del CT)"
 echo -e "  ${BL}Logs:${CL}         pct exec ${CTID} -- docker compose -f /opt/fibraos/docker-compose.prod.yml logs -f api"

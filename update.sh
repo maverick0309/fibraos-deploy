@@ -32,7 +32,20 @@
 #   REPO            repo privado (def: maverick0309/fibra-os)
 #   REF             rama/tag/commit a instalar (def: main)
 #   APP_DIR         instalación a actualizar (def: /opt/fibraos)
-#   KEEP_BACKUPS    backups a conservar (def: 5)
+#   KEEP_BACKUPS    copias COMPLETAS a conservar (def: 5). Una copia que falla se borra
+#                   entera y no cuenta, así que nunca desplaza a una buena.
+#   ESPACIO_MARGEN_MB  margen libre que se exige por disco además de lo que ocupará la
+#                   actualización (def: 1024). Antes de tocar nada se comprueba que caben
+#                   la copia de la base, el código nuevo y las imágenes nuevas; si no,
+#                   dice cuánto liberar y sale sin cambiar nada.
+#   FIBRAOS_SIN_COMPROBAR_ESPACIO=1  se salta esa comprobación. La estimación es
+#                   prudente (cuenta las imágenes enteras); úsalo solo si sabes que el
+#                   disco da para la copia de la base y el build. Si se llena a mitad, la
+#                   copia falla, se borra y la instalación no se toca.
+#
+# CADA COPIA (/opt/fibraos-backups/<fecha>/, solo para root): db.sql.gz (volcado de la
+# base), .env, .env.traps y version.txt (versión de FibraOS y revisión de la base de la
+# que es: para restaurarla hay que instalar esa versión o una más nueva).
 #
 # Flags:
 #   --dry-run     solo muestra qué versión se instalaría; no cambia nada
@@ -108,8 +121,10 @@ _base_migrada() {
 }
 
 # 🔴 Por qué NO se restaura la base sola cuando ya se migró (ADR, update.sh):
-#   · Las migraciones corren en UNA transacción (alembic/env.py): o la revisión avanzó
-#     entera o no avanzó. Si no avanzó, volver al código anterior es seguro y se hace.
+#   · Las migraciones corren en UNA transacción (alembic/env.py), salvo un bloque
+#     autocommit (la 0059: CREATE INDEX CONCURRENTLY), que confirma lo anterior: la revisión
+#     puede quedar a medio camino, pero nunca una migración a medias. Por eso se decide por
+#     la revisión LEÍDA: si no avanzó, volver al código anterior es seguro y se hace.
 #   · Si avanzó, el código anterior NO arranca (su Alembic no conoce esa revisión): volver
 #     solo al código deja la API caída, que es lo que pasaba. Volver también la base exige
 #     BORRARLA y cargar el volcado: se pierde todo lo escrito desde el backup, no hay
@@ -478,6 +493,228 @@ _publicacion_web_valida() {
   return 1
 }
 
+# ── Espacio en disco y copias ────────────────────────────────────────────────
+# (tests/test_update_espacio_y_copias.py ejecuta este bloque con `df`, `du` y `docker` falsos)
+#
+# 🔴 Ninguna de estas funciones puede fallar: corren bajo `set -E` con la trampa ERR, y un
+# `df` o un `docker` que devuelva ≠0 dispararía «La actualización falló». Lo que no se
+# puede medir se queda sin medir (y no bloquea); solo para una medida REAL e insuficiente.
+
+_RE_COPIA='^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}$'   # el nombre que pone `date` al crearla
+
+_kb_libres() {   # $1 = ruta (o su primer padre que exista) → KB libres; nada si no se sabe
+  local p="$1" v=""
+  while [[ -n "$p" && ! -e "$p" ]]; do p="$(dirname "$p")"; done
+  v="$(df -Pk "$p" 2>/dev/null | awk 'NR == 2 { print $4 }')" || v=""
+  [[ "$v" =~ ^[0-9]+$ ]] && printf '%s' "$v"
+  return 0
+}
+
+_montaje() {   # $1 = ruta → punto de montaje del sistema de ficheros que la contiene
+  local p="$1" v=""
+  while [[ -n "$p" && ! -e "$p" ]]; do p="$(dirname "$p")"; done
+  v="$(df -Pk "$p" 2>/dev/null | awk 'NR == 2 { print $6 }')" || v=""
+  printf '%s' "$v"
+  return 0
+}
+
+_kb_de() {   # $1 = fichero o carpeta → KB que ocupa; nada si no se sabe
+  local v=""
+  [[ -e "$1" ]] || return 0
+  v="$(du -sk "$1" 2>/dev/null | awk '{ print $1 }')" || v=""
+  [[ "$v" =~ ^[0-9]+$ ]] && printf '%s' "$v"
+  return 0
+}
+
+_gb() { awk -v k="$1" 'BEGIN { printf "%.1f", k / 1048576 }'; }   # KB → «1.5»
+
+# Copias COMPLETAS: nombre de fecha y volcado terminado (db.sql.gz, que solo existe tras un
+# pg_dump correcto: mientras se escribe se llama db.sql.gz.parcial). La más nueva primero.
+# Una carpeta que el ISP haya puesto ahí con otro nombre no es nuestra: ni cuenta ni se toca.
+_copias_completas() {
+  local d
+  for d in "$BACKUP_ROOT"/*/; do
+    d="${d%/}"
+    if [[ "${d##*/}" =~ $_RE_COPIA && -s "$d/db.sql.gz" ]]; then printf '%s\n' "$d"; fi
+  done | sort -r
+  return 0
+}
+
+# Carpetas de copia SIN volcado: de actualizaciones de antes que fallaron al copiar la base.
+# No cuentan entre las que se conservan y no se borran solas (llevan una copia del .env):
+# se dicen, para que el ISP decida. $1 = carpeta a excluir (la de esta pasada).
+_copias_incompletas() {
+  local d
+  for d in "$BACKUP_ROOT"/*/; do
+    d="${d%/}"
+    [[ "$d" == "${1:-}" ]] && continue
+    if [[ "${d##*/}" =~ $_RE_COPIA && ! -s "$d/db.sql.gz" ]]; then printf '%s\n' "$d"; fi
+  done | sort
+  return 0
+}
+
+# Conserva las $1 copias completas más recientes y borra el resto de las COMPLETAS. Una
+# copia fallida no cuenta, así que nunca desplaza a una buena.
+_rotar_copias() {
+  local keep="$1" d n=0
+  [[ "$keep" =~ ^[0-9]+$ ]] && (( keep >= 1 )) || keep=5
+  while IFS= read -r d; do
+    n=$((n + 1))
+    if (( n > keep )); then rm -rf "$d"; fi
+  done < <(_copias_completas)
+  return 0
+}
+
+_volcado_mas_reciente_kb() {   # tamaño del db.sql.gz de la última copia completa
+  local d=""
+  d="$(_copias_completas | head -1)" || d=""
+  [[ -n "$d" ]] && _kb_de "$d/db.sql.gz"
+  return 0
+}
+
+_kb_base() {   # tamaño de la base según Postgres, en KB. Llamar desde $APP_DIR
+  local b=""
+  b="$(docker compose -f "$COMPOSE_FILE" exec -T db \
+         psql -U "$PG_USER" -d "$PG_DB" -tAc 'SELECT pg_database_size(current_database())' \
+         2>/dev/null)" || b=""
+  b="${b//[$' \t\r\n']/}"
+  [[ "$b" =~ ^[0-9]+$ ]] && printf '%s' "$(( b / 1024 ))"
+  return 0
+}
+
+# Imágenes que usan los contenedores de FibraOS que se CONSTRUYEN aquí (api, traps, web),
+# por id. Las de la base y redis vienen de Docker Hub y no se tocan nunca.
+_imagenes_fibraos() {
+  local c id
+  for c in fibraos-api fibraos-traps fibraos-web; do
+    id="$(docker inspect -f '{{.Image}}' "$c" 2>/dev/null)" || id=""
+    if [[ "$id" == sha256:* ]]; then printf '%s\n' "$id"; fi
+  done | sort -u
+  return 0
+}
+
+_kb_imagenes_fibraos() {
+  local id t=0 b
+  while IFS= read -r id; do
+    [[ -n "$id" ]] || continue
+    b="$(docker image inspect -f '{{.Size}}' "$id" 2>/dev/null)" || b=""
+    [[ "$b" =~ ^[0-9]+$ ]] && t=$(( t + b / 1024 ))
+  done < <(_imagenes_fibraos)
+  (( t > 0 )) && printf '%s' "$t"
+  return 0
+}
+
+# ¿Hay sitio para esta actualización? Se suma lo que necesita cada sistema de ficheros
+# (en una instalación normal la copia, el código, /tmp y Docker caen en el mismo):
+#   · copia de la base: 1,5 × el último volcado; sin copia anterior, la mitad de la base;
+#   · código nuevo: el tamaño de la instalación, en /tmp (tarball) y junto a ella;
+#   · imágenes nuevas: lo que ocupan hoy las de FibraOS, hasta que se borran las viejas;
+#   · y un margen por sistema de ficheros (ESPACIO_MARGEN_MB, def 1024) para la base, que
+#     sigue escribiendo mientras tanto.
+# 0 = hay sitio (o no se pudo medir: entonces no bloquea, y se dice); 1 = falta, y lo dice.
+# Llamar desde $APP_DIR (la base se mide por compose).
+declare -A _ESPACIO_NECESITA=() _ESPACIO_DETALLE=()
+_ESPACIO_SIN_MEDIR=()
+_sumar_espacio() {   # $1 = ruta, $2 = KB, $3 = qué es
+  local m
+  [[ "$2" =~ ^[0-9]+$ ]] || return 0
+  m="$(_montaje "$1")"
+  if [[ -z "$m" ]]; then _ESPACIO_SIN_MEDIR+=("el disco de $1"); return 0; fi
+  _ESPACIO_NECESITA[$m]=$(( ${_ESPACIO_NECESITA[$m]:-0} + $2 ))
+  _ESPACIO_DETALLE[$m]+="${_ESPACIO_DETALLE[$m]:+, }$3 $(_gb "$2") GB"
+  return 0
+}
+
+_comprobar_espacio() {
+  local margen_mb="${ESPACIO_MARGEN_MB:-1024}" margen m libre falta necesita peor=0 kb raiz=""
+  if [[ "${FIBRAOS_SIN_COMPROBAR_ESPACIO:-0}" == "1" ]]; then
+    msg_info "FIBRAOS_SIN_COMPROBAR_ESPACIO=1: no se comprueba el espacio en disco."
+    return 0
+  fi
+  [[ "$margen_mb" =~ ^[0-9]+$ ]] || margen_mb=1024
+  margen=$(( margen_mb * 1024 ))
+  _ESPACIO_NECESITA=(); _ESPACIO_DETALLE=(); _ESPACIO_SIN_MEDIR=()
+
+  if [[ "$DO_BACKUP" -eq 1 ]]; then
+    kb="$(_volcado_mas_reciente_kb)"
+    if [[ -n "$kb" ]]; then
+      kb=$(( kb * 3 / 2 ))
+    else
+      kb="$(_kb_base)"; [[ -n "$kb" ]] && kb=$(( kb / 2 ))
+    fi
+    if [[ -n "$kb" ]]; then _sumar_espacio "$BACKUP_ROOT" "$kb" "copia de la base"
+    else _ESPACIO_SIN_MEDIR+=("la copia de la base"); fi
+  fi
+
+  kb="$(_kb_de "$APP_DIR")"
+  if [[ -n "$kb" ]]; then
+    _sumar_espacio "/tmp" "$kb" "descarga"
+    _sumar_espacio "$(dirname "$APP_DIR")" "$kb" "código nuevo"
+  fi
+
+  raiz="$(docker info -f '{{.DockerRootDir}}' 2>/dev/null)" || raiz=""
+  kb="$(_kb_imagenes_fibraos)"
+  if [[ "$raiz" == /* && -n "$kb" ]]; then _sumar_espacio "$raiz" "$kb" "imágenes nuevas"
+  else _ESPACIO_SIN_MEDIR+=("las imágenes de Docker"); fi
+
+  for m in "${!_ESPACIO_NECESITA[@]}"; do
+    necesita=$(( ${_ESPACIO_NECESITA[$m]} + margen ))
+    _ESPACIO_DETALLE[$m]+=", margen $(_gb "$margen") GB"
+    libre="$(_kb_libres "$m")"
+    if [[ -z "$libre" ]]; then _ESPACIO_SIN_MEDIR+=("el espacio libre de $m"); continue; fi
+    if (( libre < necesita )); then
+      falta=$(( necesita - libre ))
+      msg_err "Sin espacio en disco en ${m}: libera al menos $(_gb "$falta") GB."
+      msg_err "   Hay $(_gb "$libre") GB libres y esta actualización necesita unos $(_gb "$necesita") GB"
+      msg_err "   (${_ESPACIO_DETALLE[$m]})."
+      peor=1
+    fi
+  done
+
+  if [[ "$peor" -eq 1 ]]; then
+    msg_err "Dónde suele estar el espacio:"
+    msg_err "   · copias viejas:   du -sh ${BACKUP_ROOT}/*   (se conservan ${KEEP_BACKUPS})"
+    msg_err "   · Docker:          docker system df   (y 'docker image prune' para las imágenes sin usar)"
+    msg_err "   · registros:       journalctl --disk-usage"
+    msg_err "La estimación es prudente. Si sabes que el disco da para la copia y el build:"
+    msg_err "   ESPACIO_MARGEN_MB=0 quita el margen, y FIBRAOS_SIN_COMPROBAR_ESPACIO=1 se salta"
+    msg_err "   esta comprobación (si el disco se llena a mitad de la copia, se para sin tocar nada)."
+    return 1
+  fi
+  if [[ ${#_ESPACIO_SIN_MEDIR[@]} -gt 0 ]]; then
+    msg_info "No pude medir ${_ESPACIO_SIN_MEDIR[*]}: sigo sin comprobar ese espacio."
+  else
+    msg_ok "Espacio en disco suficiente para la actualización."
+  fi
+  return 0
+}
+
+# Tras una actualización CORRECTA: borra las imágenes de FibraOS que esta actualización
+# dejó sin usar. Solo las que eran nuestras antes del build ($1, ids), que ya no usa
+# ningún contenedor y que se han quedado sin nombre: `docker rmi` sin -f, así que una
+# imagen en uso o con nombre no se toca. Y las colgantes con la etiqueta del proyecto
+# Compose de FibraOS (si tu Compose la pone). Ninguna de otros proyectos del servidor.
+_limpiar_imagenes_viejas() {
+  local antes="$1" ahora id etiquetas proyecto="" n=0
+  ahora="$(_imagenes_fibraos)"
+  while IFS= read -r id; do
+    [[ -n "$id" ]] || continue
+    grep -qxF "$id" <<<"$ahora" && continue
+    etiquetas="$(docker image inspect -f '{{len .RepoTags}}' "$id" 2>/dev/null)" || continue
+    [[ "$etiquetas" == "0" ]] || continue
+    docker rmi "$id" >/dev/null 2>&1 && n=$(( n + 1 ))
+  done <<<"$antes"
+  proyecto="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' \
+                fibraos-api 2>/dev/null)" || proyecto=""
+  if [[ "$proyecto" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+    docker image prune -f --filter "label=com.docker.compose.project=${proyecto}" \
+      >/dev/null 2>&1 || true
+  fi
+  if (( n > 0 )); then msg_ok "Imágenes de la versión anterior borradas: ${n}."; fi
+  return 0
+}
+# ── fin del espacio y las copias
+
 line
 echo -e " ${GN}FibraOS — Actualizador${CL}  (no instala: solo actualiza)"
 line
@@ -673,12 +910,36 @@ if [[ "$CUR_VER" == "$NEW_SHORT" ]]; then
     echo -e "  ${BL}Historial:${CL}   $APP_DIR/CHANGELOG.md   (qué cambió en cada versión)"
   trap - ERR; exit 0
 fi
+# ── 2c. ¿Hay sitio? ANTES de tocar nada ──────────────────────────────────────
+# Con el disco lleno, el pg_dump fallaba a medias, la base de producción se quedaba sin
+# sitio para escribir y el mensaje culpaba al contenedor db. Ahora se mide antes.
+if ! (cd "$APP_DIR" && _comprobar_espacio); then
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    msg_err "--dry-run: una pasada normal pararía aquí por falta de espacio. No se ha cambiado nada."
+    trap - ERR; exit 0
+  fi
+  msg_err "Tu instalación NO se ha tocado: sigue funcionando la versión que tenías."
+  trap - ERR; exit 1
+fi
 if [[ "$DRY_RUN" -eq 1 ]]; then
   msg_ok "--dry-run: no se ha cambiado nada."
   trap - ERR; exit 0
 fi
 
 # ── 3. Backup (antes de tocar nada) ──────────────────────────────────────────
+# Una copia que falla se BORRA entera (también su copia del .env) y no cuenta entre las
+# que se conservan: antes quedaba una carpeta con el .env y sin base, y como la rotación
+# contaba carpetas, cinco actualizaciones fallidas se llevaban las cinco copias buenas.
+_copia_fallida() {   # $1.. = qué pasó (líneas). Borra la carpeta de esta copia y sale.
+  local l
+  [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ]] && rm -rf "$BACKUP_DIR"
+  BACKUP_DIR=""
+  for l in "$@"; do msg_err "$l"; done
+  msg_err "Aborto por seguridad: tu instalación NO se ha tocado y la copia a medias se ha borrado."
+  msg_err "Usa --no-backup solo si sabes lo que haces."
+  trap - ERR; exit 1
+}
+
 if [[ "$DO_BACKUP" -eq 1 ]]; then
   BACKUP_DIR="${BACKUP_ROOT}/$(date +%Y-%m-%d_%H%M%S)"
   mkdir -p "$BACKUP_DIR"
@@ -689,20 +950,59 @@ if [[ "$DO_BACKUP" -eq 1 ]]; then
   # Instalaciones de antes de 2026-11-04 crearon el .env con 644: se cierra a «otros» una
   # vez (sin quitar el grupo, por si el ISP lanza Compose con un usuario de ese grupo).
   chmod o-rwx "$APP_DIR/.env"
-  cp -p "$APP_DIR/.env" "$BACKUP_DIR/.env"
-  cp -p "$APP_DIR/.env.traps" "$BACKUP_DIR/.env.traps"
-  if ( cd "$APP_DIR" && docker compose -f "$COMPOSE_FILE" exec -T db \
-         pg_dump -U "$PG_USER" "$PG_DB" 2>/dev/null ) | gzip > "$BACKUP_DIR/db.sql.gz"; then
+  if ! cp -p "$APP_DIR/.env" "$BACKUP_DIR/.env" \
+     || ! cp -p "$APP_DIR/.env.traps" "$BACKUP_DIR/.env.traps"; then
+    _copia_fallida "No pude copiar el .env o el .env.traps a $BACKUP_DIR."
+  fi
+  # El volcado se escribe como .parcial y solo se renombra al terminar bien: un corte de
+  # luz a mitad deja un .parcial, que nadie confundirá con una copia buena (ni la rotación).
+  # Su stderr se GUARDA (antes iba a /dev/null y el mensaje culpaba siempre al contenedor
+  # db, también con el disco lleno). Se captura en memoria: con el disco lleno no se podría
+  # escribir en un fichero.
+  _dump_err=""
+  if _dump_err="$( { ( cd "$APP_DIR" && docker compose -f "$COMPOSE_FILE" exec -T db \
+         pg_dump -U "$PG_USER" "$PG_DB" ) | gzip > "$BACKUP_DIR/db.sql.gz.parcial"; } 2>&1 )" \
+     && [[ -s "$BACKUP_DIR/db.sql.gz.parcial" ]] \
+     && mv "$BACKUP_DIR/db.sql.gz.parcial" "$BACKUP_DIR/db.sql.gz"; then
     msg_ok "Backup BD: $(du -h "$BACKUP_DIR/db.sql.gz" | cut -f1)  ·  .env y .env.traps copiados"
   else
-    rm -f "$BACKUP_DIR/db.sql.gz"
-    msg_err "No pude hacer el dump de la BD (¿el contenedor db está arriba?)."
-    msg_err "Aborto por seguridad. Usa --no-backup solo si sabes lo que haces."
-    exit 1
+    _dump_motivo="No pude hacer el volcado de la base de datos."
+    _dump_libre="$(_kb_libres "$BACKUP_DIR")"
+    if grep -qi 'no space left' <<<"$_dump_err" \
+       || { [[ -n "$_dump_libre" ]] && (( _dump_libre < 102400 )); }; then
+      _dump_motivo="No pude hacer el volcado de la base: el disco se llenó mientras se copiaba ($(_montaje "$BACKUP_DIR")). Sin espacio en disco: libera espacio y vuelve a lanzar esto."
+    elif [[ -z "$(docker ps -q --filter 'name=^fibraos-db$' --filter 'status=running' 2>/dev/null || true)" ]]; then
+      _dump_motivo="No pude hacer el volcado de la base: el contenedor fibraos-db no está en marcha (míralo con: cd $APP_DIR && docker compose -f $COMPOSE_FILE ps db)."
+    fi
+    _dump_lineas=()
+    if [[ -n "$_dump_err" ]]; then
+      _dump_filtrado="$(printf '%s\n' "$_dump_err" | _filtrar_secretos | tail -n 8)" || _dump_filtrado=""
+      if [[ -n "$_dump_filtrado" ]]; then
+        _dump_lineas+=("Lo que dijo el volcado (sin contraseñas):")
+        while IFS= read -r _l; do _dump_lineas+=("     $_l"); done <<<"$_dump_filtrado"
+      fi
+    fi
+    _copia_fallida "$_dump_motivo" ${_dump_lineas[@]+"${_dump_lineas[@]}"}
   fi
-  # Rotación: conservar los últimos N
-  mapfile -t OLD_BK < <(ls -1dt "${BACKUP_ROOT}"/*/ 2>/dev/null | tail -n +$((KEEP_BACKUPS + 1)))
-  for d in "${OLD_BK[@]:-}"; do [[ -n "$d" ]] && rm -rf "$d"; done
+  # De qué versión es esta copia: para volver a ella hay que instalar ESE código (o uno
+  # más nuevo) antes de cargar el volcado. 600, como el resto de la carpeta.
+  _rev_copia="$(cd "$APP_DIR" && _revision_bd)" || _rev_copia=""
+  if ! ( umask 077
+         { echo "# Copia hecha por update.sh el $(date '+%Y-%m-%d %H:%M:%S %z')"
+           echo "version=${CUR_VER}"
+           echo "revision_alembic=${_rev_copia:-desconocida}"
+         } > "$BACKUP_DIR/version.txt" ) 2>/dev/null; then
+    msg_err "AVISO: no pude escribir $BACKUP_DIR/version.txt (la copia de la base sí está)."
+  fi
+  # Rotación: se conservan las últimas $KEEP_BACKUPS copias COMPLETAS (con volcado).
+  _rotar_copias "$KEEP_BACKUPS"
+  mapfile -t _incompletas < <(_copias_incompletas "$BACKUP_DIR")
+  if [[ ${#_incompletas[@]} -gt 0 ]]; then
+    msg_info "Hay ${#_incompletas[@]} carpeta(s) de copia SIN volcado de la base, de actualizaciones"
+    msg_info "anteriores que fallaron. No cuentan entre las ${KEEP_BACKUPS} que se conservan ni se"
+    msg_info "borran solas: llevan una copia de tu .env. Si no las necesitas:"
+    for _d in "${_incompletas[@]}"; do echo "    rm -rf $_d"; done
+  fi
 else
   msg_info "Backup OMITIDO (--no-backup)."
 fi
@@ -813,6 +1113,9 @@ cd "$APP_DIR"
 _preparar_perfil_avisos
 _avisar_reinicio_bd
 
+# Las imágenes de FibraOS de ANTES del build: tras un arranque correcto se borran las que
+# se hayan quedado sin usar (paso 7b). Antes se acumulaban una por actualización.
+IMAGENES_ANTES="$(_imagenes_fibraos)"
 docker compose -f "$COMPOSE_FILE" up -d --build
 
 # ── 7. Health check ──────────────────────────────────────────────────────────
@@ -837,6 +1140,10 @@ fi
 rm -rf "$OLD_DIR"
 SWAPPED=0
 trap - ERR
+
+# ── 7b. Imágenes que esta actualización dejó sin usar ───────────────────────
+# Después de quitar la trampa: un fallo aquí no puede deshacer una actualización buena.
+_limpiar_imagenes_viejas "$IMAGENES_ANTES" || true
 
 line
 msg_ok "FibraOS actualizado: ${CUR_VER}  →  ${NEW_SHORT}"
