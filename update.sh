@@ -65,6 +65,9 @@ COMPOSE_FILE="docker-compose.prod.yml"
 FIBRAOS_TOKEN="${FIBRAOS_TOKEN:-}"
 DRY_RUN=0
 DO_BACKUP=1
+# Con su barra de progreso, `docker compose` se queda colgado al primer Ctrl-C (medido en v5.1.2,
+# en `up --build` y en `down`). En texto plano sale. Un Compose antiguo ignora la variable.
+export COMPOSE_PROGRESS=plain
 
 for arg in "$@"; do
   case "$arg" in
@@ -87,6 +90,7 @@ msg_err()  { echo -e " ${RD}✘${CL} $*" >&2; }
 line()     { echo -e "${BL}------------------------------------------------------------${CL}"; }
 
 NEW_DIR=""; OLD_DIR=""; SWAPPED=0; BACKUP_DIR=""; REV_ANTES=""; NOVEDADES_TMP=""
+EN_CURSO=0   # 1 desde el backup hasta que la versión nueva responde: un corte se deshace
 PG_USER="fibraos"; PG_DB="fibraos"
 
 # Espera a /api/health. $1 = intentos de 3 s (def 60 = 3 min). 0 si respondió.
@@ -249,6 +253,7 @@ cleanup_on_err() {
   local code=$?
   [[ -n "${1:-}" ]] && code="$1"
   trap - ERR EXIT        # evita reentrar en el trap desde el propio trap
+  trap '' INT HUP TERM   # la vuelta atrás termina aunque la sesión SSH ya no exista
   set +e                 # un fallo dentro de la vuelta atrás no puede cortarla a medias
   msg_err "La actualización falló (exit $code)."
   if [[ "$SWAPPED" -eq 1 && -d "$OLD_DIR" ]]; then
@@ -262,9 +267,14 @@ cleanup_on_err() {
     else
       _volver_al_codigo_anterior
     fi
+  else
+    msg_err "Tu instalación NO se ha tocado: sigue funcionando la versión que tenías."
+    # Una copia sin volcado no sirve, y lleva el .env dentro.
+    if [[ -n "$BACKUP_DIR" && ! -f "$BACKUP_DIR/db.sql.gz" ]]; then rm -rf "$BACKUP_DIR"; BACKUP_DIR=""; fi
   fi
   [[ -n "$NEW_DIR" && -d "$NEW_DIR" ]] && rm -rf "$NEW_DIR"
   [[ -n "$NOVEDADES_TMP" ]] && rm -f "$NOVEDADES_TMP"
+  rm -f "/tmp/fibraos-$$.tgz"
   if [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ]]; then
     echo
     msg_info "Backup de esta actualización: $BACKUP_DIR  (base, .env y .env.traps)"
@@ -272,6 +282,21 @@ cleanup_on_err() {
   exit "$code"
 }
 trap cleanup_on_err ERR
+
+# Ctrl-C, la sesión SSH que se cae o un `kill`: ninguno dispara la trampa ERR. Sin esto quedaba
+# el código nuevo puesto con los contenedores viejos en marcha, y sin decir nada.
+_al_cortarse() {
+  [[ "$EN_CURSO" -eq 1 ]] || return 0
+  trap '' INT HUP TERM
+  command -v pkill >/dev/null 2>&1 && pkill -TERM -P $$   # con un `kill` suelto, el build seguiría
+  echo >&2
+  msg_err "La actualización se ha cortado a medias (Ctrl-C, sesión cerrada o kill)."
+  if [[ -n "$OLD_DIR" && -d "$OLD_DIR" ]]; then
+    msg_err "Se deja en un estado bueno. Tarda unos minutos: no apagues la máquina."
+  fi
+  cleanup_on_err 130
+}
+trap _al_cortarse EXIT
 
 # ── Docker Compose: versión mínima ───────────────────────────────────────────
 # Medido el 2026-10-15 con `docker compose config` sobre docker-compose.prod.yml y los
@@ -878,8 +903,31 @@ else
   _asegurar_env_traps "$APP_DIR"
 fi
 
+# El fichero dice qué código hay puesto; la imagen, cuál está EN MARCHA (el Dockerfile lo copia
+# dentro). Si una actualización se cortó entre las dos cosas (un apagón, o este script antes de
+# saber deshacer un corte), no coinciden: decir «ya estás al día» dejaba al ISP con lo viejo.
+_version_en_marcha() {
+  local v=""
+  v="$(cd "$APP_DIR" && docker compose -f "$COMPOSE_FILE" exec -T api cat /app/.fibraos-version 2>/dev/null)" || v=""
+  printf '%s' "${v//[$' \t\r\n']/}"
+}
+REPETIR=0; EN_MARCHA=""
 if [[ "$CUR_VER" == "$NEW_SHORT" ]]; then
-  msg_ok "Ya estás en la última versión (${NEW_SHORT}). No hay código que actualizar."
+  EN_MARCHA="$(_version_en_marcha)"
+  if [[ -n "$EN_MARCHA" && "$EN_MARCHA" != "$NEW_SHORT" ]]; then
+    REPETIR=1
+    msg_err "El código ${NEW_SHORT} está descargado, pero lo que está en marcha es ${EN_MARCHA}:"
+    msg_err "una actualización anterior se cortó a medias. Se repite entera."
+  fi
+fi
+
+if [[ "$CUR_VER" == "$NEW_SHORT" && "$REPETIR" -eq 0 ]]; then
+  if [[ -z "$EN_MARCHA" ]]; then
+    msg_err "No pude comprobar qué versión está en marcha (¿la API está parada?). Si la última"
+    msg_err "actualización se cortó, termina de ponerla con:"
+    msg_err "   cd $APP_DIR && docker compose -f $COMPOSE_FILE up -d --build"
+  fi
+  msg_ok "Ya estás en la última versión (${NEW_SHORT}). No hay código que descargar."
   # Si se acaba de añadir algo a .env.traps, la API tiene que recrearse para leerlo: fija
   # la contraseña del rol del receptor al arrancar, y sin TRAPS_KEY no genera credenciales
   # de avisos. `up -d` sin --build recrea SOLO lo que cambió (api, y traps si está en su
@@ -971,9 +1019,10 @@ _copia_fallida() {   # $1.. = qué pasó (líneas). Borra la carpeta de esta cop
   for l in "$@"; do msg_err "$l"; done
   msg_err "Aborto por seguridad: tu instalación NO se ha tocado y la copia a medias se ha borrado."
   msg_err "Usa --no-backup solo si sabes lo que haces."
-  trap - ERR; exit 1
+  trap - ERR EXIT; exit 1
 }
 
+EN_CURSO=1
 if [[ "$DO_BACKUP" -eq 1 ]]; then
   BACKUP_DIR="${BACKUP_ROOT}/$(date +%Y-%m-%d_%H%M%S)"
   mkdir -p "$BACKUP_DIR"
@@ -1052,7 +1101,7 @@ HTTP_CODE="$(_gh_get "https://api.github.com/repos/${REPO}/tarball/${REF}" "/tmp
 if [[ "$HTTP_CODE" != "200" ]]; then
   _fallo_github "$HTTP_CODE" "descargar el código"
   rm -f "/tmp/fibraos-$$.tgz"; rm -rf "$NEW_DIR"; NEW_DIR=""
-  trap - ERR; exit 1
+  trap - ERR EXIT; exit 1
 fi
 tar xzf "/tmp/fibraos-$$.tgz" -C "$NEW_DIR" --strip-components=1
 rm -f "/tmp/fibraos-$$.tgz"
@@ -1109,7 +1158,6 @@ msg_ok ".env y .env.traps conservados (misma SECRET_KEY y TRAPS_KEY → credenci
 # mismo servidor. Mal escrito, `docker compose config` fallaría justo abajo culpando a
 # tu Compose. Se para AQUÍ, antes del intercambio: la instalación sigue intacta.
 if ! (cd "$NEW_DIR" && _publicacion_web_valida); then
-  msg_err "Tu instalación NO se ha tocado: sigue funcionando la versión que tenías."
   cleanup_on_err 1
 fi
 
@@ -1122,7 +1170,6 @@ if ! _cfg_err="$(cd "$NEW_DIR" && docker compose -f "$COMPOSE_FILE" config -q 2>
   msg_err "de la versión nueva:"
   printf '%s\n' "$_cfg_err" | head -5 | sed 's/^/     /' >&2
   msg_err "Actualiza Docker Compose (paquete docker-compose-plugin) y vuelve a lanzar esto."
-  msg_err "Tu instalación NO se ha tocado: sigue funcionando la versión que tenías."
   cleanup_on_err 1
 fi
 
@@ -1133,10 +1180,10 @@ REV_ANTES="$(cd "$APP_DIR" && _revision_bd)"
 # ── 6. Intercambio + arranque ────────────────────────────────────────────────
 OLD_DIR="${APP_DIR}.old.$$"
 msg_info "Aplicando la nueva versión…"
+SWAPPED=1   # ANTES del primer mv: si algo falla entre los dos, $OLD_DIR vuelve a su sitio
 mv "$APP_DIR" "$OLD_DIR"
 mv "$NEW_DIR" "$APP_DIR"
 NEW_DIR=""
-SWAPPED=1
 
 msg_info "Reconstruyendo y levantando el stack (puede tardar unos minutos)…"
 cd "$APP_DIR"
@@ -1170,10 +1217,18 @@ if [[ "$OK" -ne 1 ]]; then
   cleanup_on_err 1
 fi
 
-# Éxito → limpiar la copia anterior
-rm -rf "$OLD_DIR"
+# Éxito → limpiar la copia anterior. Primero se quitan las trampas: un corte a mitad del
+# borrado no puede «volver» a un código anterior que ya está medio borrado.
+EN_CURSO=0
 SWAPPED=0
-trap - ERR
+trap - ERR EXIT
+rm -rf "$OLD_DIR" || msg_err "No pude borrar $OLD_DIR (el código anterior, ya sin uso): bórralo a mano."
+# Las que dejó un apagón en una actualización anterior: no se borran solas, llevan tu .env.
+for _d in "$APP_DIR".old.* "$APP_DIR".new.*; do
+  [[ -d "$_d" ]] || continue
+  msg_info "Queda una carpeta de una actualización que se cortó. Lleva una copia de tu .env. Si no la necesitas:"
+  echo "    rm -rf $_d"
+done
 
 # ── 7b. Imágenes que esta actualización dejó sin usar ───────────────────────
 # Después de quitar la trampa: un fallo aquí no puede deshacer una actualización buena.
