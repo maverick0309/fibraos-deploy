@@ -90,6 +90,7 @@ msg_err()  { echo -e " ${RD}✘${CL} $*" >&2; }
 line()     { echo -e "${BL}------------------------------------------------------------${CL}"; }
 
 NEW_DIR=""; OLD_DIR=""; SWAPPED=0; BACKUP_DIR=""; REV_ANTES=""; NOVEDADES_TMP=""
+API_PARADA=0 # 1 cuando esta pasada ya ha parado la API para recrearla
 EN_CURSO=0   # 1 desde el backup hasta que la versión nueva responde: un corte se deshace
 PG_USER="fibraos"; PG_DB="fibraos"
 
@@ -183,6 +184,8 @@ _volver_al_codigo_anterior() {
     return
   fi
   cd "$APP_DIR" || return
+  # Si no se llegó a parar la API (falló el build), sigue siendo la de antes: no se toca.
+  [[ "$API_PARADA" -eq 1 ]] && docker compose -f "$COMPOSE_FILE" build >/dev/null 2>&1 && _parar_api
   docker compose -f "$COMPOSE_FILE" up -d --build >/dev/null 2>&1
   # Se COMPRUEBA, no se da por hecho: antes decía «stack levantado» sin haberlo mirado.
   if _esperar_api; then
@@ -476,11 +479,12 @@ _shm_declarado_bytes() {
 }
 
 # Hay cambios del compose que obligan a Docker a recrear el contenedor de la base: la
-# primera vez que entra en la red del receptor (`traps_net`) y la primera vez que recibe
-# su `/dev/shm` propio. Se dice antes, UNA vez aunque coincidan, para que nadie se asuste.
+# primera vez que entra en la red del receptor (`traps_net`), que recibe su `/dev/shm` propio
+# o que arranca con los ajustes que escriben menos en disco. Se dice antes, UNA vez aunque
+# coincidan, para que nadie se asuste.
 # Si el contenedor no existe todavía, no hay nada que reiniciar y no se avisa.
 _avisar_reinicio_bd() {
-  local redes="" shm_actual="" shm_quiere="" motivos=()
+  local redes="" shm_actual="" shm_quiere="" orden="" motivos=()
   docker inspect fibraos-db >/dev/null 2>&1 || return 0
   if grep -q 'traps_net' "$COMPOSE_FILE" 2>/dev/null; then
     redes="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' \
@@ -493,12 +497,25 @@ _avisar_reinicio_bd() {
     [[ -n "$shm_actual" && "$shm_actual" != "$shm_quiere" ]] \
       && motivos+=("recibe más memoria de trabajo y más margen para pararse ordenadamente")
   fi
+  if grep -qE '^ +command:.*wal_compression' "$COMPOSE_FILE" 2>/dev/null; then
+    orden="$(docker inspect -f '{{join .Config.Cmd " "}}' fibraos-db 2>/dev/null)" || orden=""
+    [[ -n "$orden" && "$orden" != *wal_compression* ]] && motivos+=("pasa a escribir bastante menos en disco")
+  fi
   [[ ${#motivos[@]} -eq 0 ]] && return 0
-  local por="${motivos[0]}"
-  [[ ${#motivos[@]} -gt 1 ]] && por="${motivos[0]} y ${motivos[1]}"
+  local por="${motivos[0]}" n=${#motivos[@]}
+  [[ $n -eq 3 ]] && por+=", ${motivos[1]}"
+  [[ $n -gt 1 ]] && por+=" y ${motivos[n-1]}"
   msg_info "Esta vez se reinicia UNA vez la base de datos (${por})."
   msg_info "Notarás el panel sin responder unos segundos (en una base grande, hasta un par de"
   msg_info "minutos, el tiempo de cerrarla bien). No se pierde ningún dato y no tienes que hacer nada."
+}
+
+# La API se para ANTES que la base. `up -d`, si le toca recrear la base, la para la primera: la
+# API que sigue viva ya no puede anotar lo que tuviera a medias, y una petición que se estuviera
+# conectando espera a una base que no está. Medido: 2 minutos sin panel, hasta que Docker la mata.
+_parar_api() {
+  API_PARADA=1
+  docker compose -f "$COMPOSE_FILE" stop api >/dev/null 2>&1 || true
 }
 # ── fin de las funciones de avisos ───────────────────────────────────────────
 
@@ -941,6 +958,7 @@ if [[ "$CUR_VER" == "$NEW_SHORT" && "$REPETIR" -eq 0 ]]; then
     msg_info "Se recrea la API para que lea lo añadido a .env.traps (sin reconstruir nada)…"
     _preparar_perfil_avisos
     _avisar_reinicio_bd
+    _parar_api
     if docker compose -f "$COMPOSE_FILE" up -d && _esperar_api; then
       msg_ok "API respondiendo con la configuración de avisos cargada."
     else
@@ -1197,6 +1215,8 @@ _avisar_reinicio_bd
 # Las imágenes de FibraOS de ANTES del build: tras un arranque correcto se borran las que
 # se hayan quedado sin usar (paso 7b). Antes se acumulaban una por actualización.
 IMAGENES_ANTES="$(_imagenes_fibraos)"
+docker compose -f "$COMPOSE_FILE" build   # con el panel en marcha: es lo que más tarda
+_parar_api
 docker compose -f "$COMPOSE_FILE" up -d --build
 
 # ── 7. Health check ──────────────────────────────────────────────────────────
