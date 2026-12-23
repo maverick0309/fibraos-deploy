@@ -128,6 +128,16 @@ _base_migrada() {
   [[ -n "$REV_ANTES" && -n "$r" && "$r" != "$REV_ANTES" ]]
 }
 
+# ¿Hay una migración en curso? Con la API sin responder, una transacción que llega por la red y
+# lleva más de 30 s abierta es la suya (el psql y el pg_dump de este script van por el socket).
+_migrando() {
+  local n=""
+  n="$(docker compose -f "$COMPOSE_FILE" exec -T db psql -U "$PG_USER" -d "$PG_DB" -tAc \
+         "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND client_addr IS NOT NULL AND state <> 'idle' AND xact_start < now() - interval '30 seconds'" \
+         2>/dev/null)" || n=""
+  [[ "${n//[$' \t\r\n']/}" =~ ^[1-9][0-9]*$ ]]
+}
+
 # 🔴 Por qué NO se restaura la base sola cuando ya se migró (ADR, update.sh):
 #   · Las migraciones corren en UNA transacción (alembic/env.py), salvo un bloque
 #     autocommit (la 0059: CREATE INDEX CONCURRENTLY), que confirma lo anterior: la revisión
@@ -184,8 +194,8 @@ _volver_al_codigo_anterior() {
     return
   fi
   cd "$APP_DIR" || return
-  # Si no se llegó a parar la API (falló el build), sigue siendo la de antes: no se toca.
-  [[ "$API_PARADA" -eq 1 ]] && docker compose -f "$COMPOSE_FILE" build >/dev/null 2>&1 && _parar_api
+  # La API ya está parada (cleanup_on_err), salvo si falló el build: entonces sigue siendo la
+  # de antes y no se toca.
   docker compose -f "$COMPOSE_FILE" up -d --build >/dev/null 2>&1
   # Se COMPRUEBA, no se da por hecho: antes decía «stack levantado» sin haberlo mirado.
   if _esperar_api; then
@@ -263,6 +273,12 @@ cleanup_on_err() {
     local rev_ahora=""
     if cd "$APP_DIR" 2>/dev/null; then
       _guardar_log_api   # antes de recrear nada: la vuelta atrás borra este registro
+      # 🔴 PRIMERO se para la API y DESPUÉS se lee la revisión. Al revés, una migración en curso
+      # terminaba mientras se la paraba, y se volvía a un código que no arranca con esa base.
+      if [[ "$API_PARADA" -eq 1 ]]; then
+        msg_info "Paro la API antes de mirar cómo quedó la base (si la estaba migrando, hasta 2 minutos)…"
+        _parar_api
+      fi
       rev_ahora="$(_revision_bd)"
     fi
     if [[ -n "$REV_ANTES" && -n "$rev_ahora" && "$rev_ahora" != "$REV_ANTES" ]]; then
@@ -1222,14 +1238,26 @@ docker compose -f "$COMPOSE_FILE" up -d --build
 # ── 7. Health check ──────────────────────────────────────────────────────────
 msg_info "Esperando a que la API responda…"
 OK=0
-if _esperar_api; then
-  OK=1
-elif _base_migrada; then
-  # La base ya cambió de revisión: el código anterior no arrancaría contra ella, así que
-  # rendirse ahora no arregla nada. Puede que solo esté tardando: se le da más tiempo.
-  msg_info "La base ya se migró y la API aún no responde: le doy 3 minutos más…"
-  _esperar_api && OK=1
-fi
+_vueltas=0
+_prorroga=0
+while true; do
+  if _esperar_api; then
+    OK=1
+    break
+  elif [[ "$_vueltas" -lt 10 ]] && _migrando; then
+    # Una migración larga (una base grande, un disco lento) no es un fallo. Deshacerla a los 3
+    # minutos dejaría a ese ISP sin poder actualizar nunca. Con tope: unos 30 minutos.
+    _vueltas=$((_vueltas + 1))
+    msg_info "La base se está adaptando a la versión nueva. En una base grande tarda; sigo esperando…"
+  elif [[ "$_prorroga" -eq 0 ]] && _base_migrada; then
+    # La base ya cambió de revisión: el código anterior no arrancaría contra ella, así que
+    # rendirse ahora no arregla nada. Puede que solo esté tardando: se le da más tiempo.
+    _prorroga=1
+    msg_info "La base ya se migró y la API aún no responde: le doy 3 minutos más…"
+  else
+    break
+  fi
+done
 if [[ "$OK" -ne 1 ]]; then
   msg_err "La API no respondió tras la actualización."
   docker compose -f "$COMPOSE_FILE" ps || true
