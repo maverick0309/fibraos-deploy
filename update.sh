@@ -139,10 +139,11 @@ _migrando() {
 }
 
 # 🔴 Por qué NO se restaura la base sola cuando ya se migró (ADR, update.sh):
-#   · Las migraciones corren en UNA transacción (alembic/env.py), salvo un bloque
-#     autocommit (la 0059: CREATE INDEX CONCURRENTLY), que confirma lo anterior: la revisión
-#     puede quedar a medio camino, pero nunca una migración a medias. Por eso se decide por
-#     la revisión LEÍDA: si no avanzó, volver al código anterior es seguro y se hace.
+#   · Las migraciones pendientes corren en UNA transacción (alembic/env.py) y ninguna
+#     confirma a mitad: si una falla, la base sigue en la revisión de partida. Hasta el
+#     2026-12-25 la 0059, la 0060 y la 0068 sí confirmaban, y pudieron dejar una base a medio
+#     camino. Por eso se decide por la revisión LEÍDA: si no avanzó, volver al código
+#     anterior es seguro y se hace.
 #   · Si avanzó, el código anterior NO arranca (su Alembic no conoce esa revisión): volver
 #     solo al código deja la API caída, que es lo que pasaba. Volver también la base exige
 #     BORRARLA y cargar el volcado: se pierde todo lo escrito desde el backup, no hay
@@ -152,10 +153,9 @@ _migrando() {
 #     migraciones son reentrantes), se mira si la API responde, y se dan los comandos
 #     exactos para volver atrás a mano si la persona lo decide.
 _se_queda_la_nueva() {   # $1 = revisión actual de la base
-  local guardado="$OLD_DIR"
+  local guardado="$OLD_DIR" opcion="" volver="$APP_DIR/deploy/volver-version.sh"
   msg_err "La base de datos ya está migrada a la versión nueva (${REV_ANTES} → $1)."
-  msg_err "El código anterior NO arranca contra una base migrada, así que NO se vuelve"
-  msg_err "atrás: se queda la versión nueva, que es la que corresponde a esa base."
+  msg_err "El código anterior no arranca con una base migrada: de momento se queda la versión nueva."
   if [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ]] && mv "$OLD_DIR" "$BACKUP_DIR/codigo-anterior"; then
     guardado="$BACKUP_DIR/codigo-anterior"
   fi
@@ -163,12 +163,20 @@ _se_queda_la_nueva() {   # $1 = revisión actual de la base
   if _esperar_api 20; then
     msg_ok "La API responde con la versión nueva."
   else
-    msg_err "La API NO responde. Qué hacer:"
-    echo "    1. Mira por qué:  cd $APP_DIR && docker compose -f $COMPOSE_FILE logs --tail 100 api"
-    echo "    2. Mándanos esa salida: con la base ya migrada, lo normal es arreglarlo hacia"
-    echo "       delante (una versión corregida), no volver atrás."
+    msg_err "La API NO responde. Mándanos el registro que se ha guardado, o esta salida:"
+    echo "    cd $APP_DIR && docker compose -f $COMPOSE_FILE logs --tail 100 api"
   fi
   echo
+  # Con la herramienta de vuelta y la copia de esta pasada completa, UNA orden: baja de versión una
+  # COPIA de la base, así que no pierde lo escrito y no necesita que la API responda. Los pasos a mano
+  # (que sí lo pierden) solo cuando no se puede: base anterior a la 0046, o sin el código guardado.
+  if [[ -f "$volver" && -f "$BACKUP_DIR/version.txt" && -s "$BACKUP_DIR/codigo.tgz" \
+        && "$REV_ANTES" =~ ^[0-9]{4}$ ]] && (( 10#$REV_ANTES >= 46 )); then
+    [[ "$APP_DIR" == /opt/fibraos ]] || opcion="$(printf ' --app-dir %q' "$APP_DIR")"
+    msg_info "Para volver a la versión que tenías SIN perder datos (tarda unos minutos):"
+    printf '    bash %q --confirmar --copia %q%s\n' "$volver" "$BACKUP_DIR" "$opcion"
+    return 0
+  fi
   msg_info "El código anterior está guardado en: $guardado"
   if [[ -n "$BACKUP_DIR" && -f "$BACKUP_DIR/db.sql.gz" ]]; then
     msg_info "Volver atrás A MANO (BORRA todo lo que se escribió en la base después del backup):"
