@@ -90,6 +90,10 @@ msg_err()  { echo -e " ${RD}✘${CL} $*" >&2; }
 line()     { echo -e "${BL}------------------------------------------------------------${CL}"; }
 
 NEW_DIR=""; OLD_DIR=""; SWAPPED=0; BACKUP_DIR=""; REV_ANTES=""; NOVEDADES_TMP=""
+# Lo que se baja o se genera va en una carpeta PRIVADA (0700) con nombre al azar. Con nombres
+# previsibles en /tmp y como root, otro usuario del servidor podía dejar puesto un enlace.
+TMP_PRIV=""
+_borrar_tmp() { [[ -z "$TMP_PRIV" ]] || rm -rf -- "$TMP_PRIV"; TMP_PRIV=""; NOVEDADES_TMP=""; }
 API_PARADA=0 # 1 cuando esta pasada ya ha parado la API para recrearla
 EN_CURSO=0   # 1 desde el backup hasta que la versión nueva responde: un corte se deshace
 PG_USER="fibraos"; PG_DB="fibraos"
@@ -316,8 +320,7 @@ cleanup_on_err() {
     if [[ -n "$BACKUP_DIR" && ! -f "$BACKUP_DIR/db.sql.gz" ]]; then rm -rf "$BACKUP_DIR"; BACKUP_DIR=""; fi
   fi
   [[ -n "$NEW_DIR" && -d "$NEW_DIR" ]] && rm -rf "$NEW_DIR"
-  [[ -n "$NOVEDADES_TMP" ]] && rm -f "$NOVEDADES_TMP"
-  rm -f "/tmp/fibraos-$$.tgz"
+  _borrar_tmp
   if [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ]]; then
     echo
     msg_info "Backup de esta actualización: $BACKUP_DIR  (base, .env y .env.traps)"
@@ -329,7 +332,7 @@ trap cleanup_on_err ERR
 # Ctrl-C, la sesión SSH que se cae o un `kill`: ninguno dispara la trampa ERR. Sin esto quedaba
 # el código nuevo puesto con los contenedores viejos en marcha, y sin decir nada.
 _al_cortarse() {
-  [[ "$EN_CURSO" -eq 1 ]] || return 0
+  [[ "$EN_CURSO" -eq 1 ]] || { _borrar_tmp; return 0; }
   trap '' INT HUP TERM
   command -v pkill >/dev/null 2>&1 && pkill -TERM -P $$   # con un `kill` suelto, el build seguiría
   echo >&2
@@ -878,12 +881,13 @@ FIBRAOS_TOKEN="${FIBRAOS_TOKEN//[$' \t\r\n']/}"
 # ISP se queda mirando su servidor buscando una avería que no existe. Por eso aquí se
 # pide SIN -f, se mira el código HTTP y se explica en palabras.
 
-# Deja el cuerpo en $2 y devuelve el código HTTP por stdout (000 = no hubo respuesta).
+# Deja el cuerpo en $2, las cabeceras en $2.cab y devuelve el código HTTP por stdout
+# (000 = no hubo respuesta).
 _gh_get() {   # $1 = URL, $2 = fichero de salida
   local code=""
   # Ojo: cuando curl falla del todo YA imprime «000» por el -w, así que un
   # `|| echo 000` de más devolvía «000000» y el mensaje salía como código raro.
-  code="$(curl -sSL -o "$2" -w '%{http_code}' \
+  code="$(curl -sSL -o "$2" -D "$2.cab" -w '%{http_code}' \
                -H "Authorization: Bearer ${FIBRAOS_TOKEN}" \
                -H "Accept: application/vnd.github+json" \
                "$1" 2>/dev/null)" || true
@@ -929,19 +933,48 @@ _fallo_github() {   # $1 = código HTTP, $2 = qué se estaba haciendo
   msg_err "Tu instalación NO se ha tocado: sigue funcionando la versión que tenías."
 }
 
+# El token caduca y nadie lo recuerda: el día que pasa, la actualización se para con un 401 y
+# hay que pedir otro a quien da soporte. GitHub manda la fecha en cada respuesta, así que se
+# avisa antes. Un token sin caducidad no trae la cabecera: entonces no se dice nada.
+CADUCA_TOKEN=""          # AAAA-MM-DD, o vacío si no consta
+CADUCA_TOKEN_DIAS=""     # días completos que le quedan
+DIAS_AVISO_TOKEN=30
+_leer_caducidad_token() {   # $1 = fichero de cabeceras
+  local crudo="" fin=""
+  [[ -r "$1" ]] || return 0
+  crudo="$(tr -d '\r' < "$1" \
+           | sed -n 's/^github-authentication-token-expiration:[[:space:]]*//Ip' | sed -n '1p')" || return 0
+  # Solo una fecha con forma de fecha: `date -d` acepta casi cualquier texto.
+  [[ "$crudo" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}[[:space:]][0-9:]{8}([[:space:]](UTC|[+-][0-9]{4}))?$ ]] || return 0
+  fin="$(date -d "$crudo" +%s 2>/dev/null)" || return 0
+  CADUCA_TOKEN="${crudo:0:10}"
+  CADUCA_TOKEN_DIAS=$(( (fin - $(date +%s)) / 86400 ))
+}
+_avisar_caducidad_token() {
+  [[ -n "$CADUCA_TOKEN" ]] || return 0
+  (( CADUCA_TOKEN_DIAS <= DIAS_AVISO_TOKEN )) || return 0
+  local cuando="dentro de ${CADUCA_TOKEN_DIAS} días"
+  (( CADUCA_TOKEN_DIAS != 1 )) || cuando="dentro de 1 día"
+  (( CADUCA_TOKEN_DIAS > 0 )) || cuando="en menos de un día"
+  msg_err "AVISO: tu token de actualizaciones caduca el ${CADUCA_TOKEN} (${cuando})."
+  msg_err "       Pide ya uno nuevo a quien te da soporte. FibraOS seguirá funcionando,"
+  msg_err "       pero desde ese día no podrás actualizar."
+}
+
 # ── 2. Qué versión hay y cuál se instalaría ──────────────────────────────────
 CUR_VER="$(cat "$APP_DIR/.fibraos-version" 2>/dev/null || echo "desconocida (instalación previa al versionado)")"
 msg_info "Consultando ${REPO}@${REF}…"
 # Se captura la respuesta ENTERA antes de extraer: si se hace `curl | grep -m1`,
 # grep cierra la tubería al primer match y curl muere con "error 23" (SIGPIPE).
-API_TMP="/tmp/fibraos-api-$$.json"
+TMP_PRIV="$(mktemp -d /tmp/fibraos.XXXXXXXXXX)"
+API_TMP="$TMP_PRIV/version.json"
 HTTP_CODE="$(_gh_get "https://api.github.com/repos/${REPO}/commits/${REF}" "$API_TMP")"
 if [[ "$HTTP_CODE" != "200" ]]; then
   _fallo_github "$HTTP_CODE" "consultar qué versión hay disponible"
-  rm -f "$API_TMP"
   trap - ERR; exit 1
 fi
-API_JSON="$(cat "$API_TMP")"; rm -f "$API_TMP"
+_leer_caducidad_token "$API_TMP.cab"
+API_JSON="$(cat "$API_TMP")"
 NEW_SHA="$(printf '%s\n' "$API_JSON" \
            | sed -n 's/^[[:space:]]*"sha"[[:space:]]*:[[:space:]]*"\([a-f0-9]\{7,\}\)".*/\1/p' \
            | sed -n '1p')"
@@ -952,7 +985,9 @@ NEW_SHORT="${NEW_SHA:0:8}"
 echo
 echo -e "  ${BL}Versión actual:${CL} $CUR_VER"
 echo -e "  ${BL}Versión nueva:${CL}  ${NEW_SHORT}  (${REPO}@${REF})"
+[[ -z "$CADUCA_TOKEN" ]] || echo -e "  ${BL}Tu token vale hasta:${CL} ${CADUCA_TOKEN}"
 echo
+_avisar_caducidad_token
 
 # Un cambio de clave cortado a medias (deploy/cambiar-clave.sh): la base y el .env pueden tener
 # claves distintas. Arrancar la API así mandaría contraseñas ilegibles a las OLTs. Se mira ANTES
@@ -1111,7 +1146,7 @@ _copia_fallida() {   # $1.. = qué pasó (líneas). Borra la carpeta de esta cop
   for l in "$@"; do msg_err "$l"; done
   msg_err "Aborto por seguridad: tu instalación NO se ha tocado y la copia a medias se ha borrado."
   msg_err "Usa --no-backup solo si sabes lo que haces."
-  trap - ERR EXIT; exit 1
+  _borrar_tmp; trap - ERR EXIT; exit 1
 }
 
 EN_CURSO=1
@@ -1198,14 +1233,14 @@ msg_info "Descargando código ${NEW_SHORT}…"
 # Sin `-f` y mirando el código: si el token caducó ENTRE la consulta de arriba y esta
 # descarga —o si tiene permiso para ver el repositorio pero no para bajarlo—, lo que
 # veía el ISP era «exit 22» y ninguna pista de que el problema fuese su token.
-HTTP_CODE="$(_gh_get "https://api.github.com/repos/${REPO}/tarball/${REF}" "/tmp/fibraos-$$.tgz")"
+HTTP_CODE="$(_gh_get "https://api.github.com/repos/${REPO}/tarball/${REF}" "$TMP_PRIV/codigo.tgz")"
 if [[ "$HTTP_CODE" != "200" ]]; then
   _fallo_github "$HTTP_CODE" "descargar el código"
-  rm -f "/tmp/fibraos-$$.tgz"; rm -rf "$NEW_DIR"; NEW_DIR=""
-  trap - ERR EXIT; exit 1
+  rm -rf "$NEW_DIR"; NEW_DIR=""
+  _borrar_tmp; trap - ERR EXIT; exit 1
 fi
-tar xzf "/tmp/fibraos-$$.tgz" -C "$NEW_DIR" --strip-components=1
-rm -f "/tmp/fibraos-$$.tgz"
+tar xzf "$TMP_PRIV/codigo.tgz" -C "$NEW_DIR" --strip-components=1
+rm -f "$TMP_PRIV/codigo.tgz"
 unset FIBRAOS_TOKEN
 [[ -f "$NEW_DIR/$COMPOSE_FILE" ]] || { msg_err "El tarball no trae $COMPOSE_FILE — abortando."; exit 1; }
 
@@ -1222,7 +1257,7 @@ unset FIBRAOS_TOKEN
 #
 # Se calcula AQUÍ porque es el único momento en que existen las dos versiones del
 # fichero a la vez: después del intercambio, la vieja ya no está en su sitio.
-NOVEDADES_TMP="/tmp/fibraos-novedades-$$.md"
+NOVEDADES_TMP="$TMP_PRIV/novedades.md"
 
 _extraer_novedades() {   # $1 = CHANGELOG instalado, $2 = CHANGELOG nuevo
   [[ -f "$2" ]] || return 1
@@ -1404,7 +1439,7 @@ else
   echo -e "  ${BL}Novedades:${CL}   (esta versión no trae entrada en el registro de cambios)"
 fi
 echo -e "  ${BL}Historial:${CL}   $APP_DIR/CHANGELOG.md   (todas las versiones)"
-rm -f "$NOVEDADES_TMP"
+_borrar_tmp
 
 echo -e "  ${BL}Datos:${CL}       intactos (volumen postgres_data)"
 echo -e "  ${BL}Config:${CL}      $APP_DIR/.env y .env.traps conservados (mismas SECRET_KEY y TRAPS_KEY)"
@@ -1413,3 +1448,4 @@ echo -e "  ${BL}Config:${CL}      $APP_DIR/.env y .env.traps conservados (mismas
   echo -e "  ${BL}¿No te sirve?${CL} bash $APP_DIR/deploy/volver-version.sh   (ensayo: enseña qué se perdería)"
 echo -e "  ${BL}Logs:${CL}        docker compose -f $APP_DIR/$COMPOSE_FILE logs -f api"
 line
+_avisar_caducidad_token

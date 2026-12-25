@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# FibraOS — Instalador para Proxmox VE (LXC)
+# FibraOS — Instalador: Proxmox VE (crea un contenedor LXC) o un Debian/Ubuntu normal
 # ------------------------------------------------------------------------------
-# Detecta automáticamente la versión de Proxmox VE y aplica la configuración
-# correcta para Docker en LXC unprivileged:
+# La misma orden vale para los dos. Mira dónde está:
+#
+#   · Host Proxmox VE → crea un contenedor LXC y lo instala dentro.
+#   · Cualquier otro Debian o Ubuntu → instala en ESE servidor, en /opt/fibraos.
+#     Antes de tocar nada comprueba que cabe y que no pisa otra cosa (`_comprobar_linux`).
+#
+# En Proxmox detecta la versión y aplica la configuración correcta para Docker en
+# un LXC unprivileged:
 #
 #   PVE 8 (Debian 12, kernel 6.2-6.8):
 #     - AppArmor unconfined + reglas cgroup2 en el config del LXC
@@ -14,10 +20,11 @@
 #     - overlay2 nativo (kernel 6.8+ lo soporta sin fuse)
 #     - Plantilla Debian 13 (fallback a Debian 12)
 #
-# USO (en el HOST Proxmox, como root):
-#   FIBRAOS_TOKEN=github_pat_xxx ./install.sh
+# USO (como root, en el host Proxmox o en el servidor Linux):
+#   ./fibraos-lxc.sh          (pide el token sin enseñarlo)
 #
-# Variables de entorno (todas opcionales salvo el token):
+# Variables de entorno (todas opcionales salvo el token; las del contenedor y la red
+# —CTID, CT_HOSTNAME, DISK_GB…, NET_MODE…— solo cuentan en Proxmox):
 #   FIBRAOS_TOKEN   token GitHub RO (si no se pasa, se pide por prompt)
 #   REPO            repo privado (def: maverick0309/fibra-os)
 #   REF             rama/tag (def: main)
@@ -64,6 +71,8 @@ ADMIN_NAME="${ADMIN_NAME:-Admin}"
 ADMIN_PASSWORD="${ADMIN_PASSWORD:-}"
 FIBRAOS_TOKEN="${FIBRAOS_TOKEN:-}"
 CTID="${CTID:-}"
+MODO=""                     # lxc | directo: lo decide lo que hay en la máquina, no el usuario
+DESTINO="/opt/fibraos"      # fijo: es donde lo buscan update.sh, las copias y el resto
 
 # ── Logging ───────────────────────────────────────────────────────────────────
 if [[ -t 1 ]]; then
@@ -166,7 +175,108 @@ _datos_del_isp() {
 _linea_b64() { printf '%s' "$1" | base64 -w0; printf '\n'; }
 # ── fin de la validación de los datos del ISP
 
+# ── Servidor Linux normal: comprobación (sin tocar nada) ─────────────────────
+# (tests/test_instalador_linux.py ejecuta este bloque suelto)
+
+_puerto_ocupado() {   # 0 si alguien escucha en el puerto TCP $1, en cualquier dirección
+  if command -v ss >/dev/null 2>&1; then
+    [[ -n "$(ss -H -ltn "sport = :$1" 2>/dev/null)" ]]
+  else
+    (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
+  fi
+}
+
+_limpiar_a_medias() {   # las órdenes para quitar una instalación que no llegó a terminar
+  printf '%s\n' \
+    "    docker ps -aq --filter name=^fibraos- | xargs -r docker rm -f" \
+    "    docker volume rm -f fibraos_postgres_data" \
+    "    rm -rf ${DESTINO}"
+}
+
+# $1 = os-release · $2 = carpeta de destino · $3 = carpeta que solo existe con systemd.
+# Dice TODO lo que falla de una vez. 0 si se puede instalar; 1 si no.
+_comprobar_linux() {
+  local os="$1" destino="$2" systemd="$3" id="" nombre="" mal=0 p libres mem v
+  if [[ -r "$os" ]]; then
+    id="$(sed -n 's/^ID="\{0,1\}\([a-z0-9._-]*\)"\{0,1\}$/\1/p' "$os")"
+    nombre="$(sed -n 's/^PRETTY_NAME="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$os")"
+  fi
+  if [[ "$id" != "debian" && "$id" != "ubuntu" ]]; then
+    msg_err "Este instalador vale para Proxmox VE, Debian y Ubuntu, y esto es «${nombre:-desconocido}»."
+    msg_err "  En otra distribución se instala a mano: INSTALL.md, sección 2."
+    mal=1
+  fi
+  if [[ ! -d "$systemd" ]]; then
+    msg_err "Falta systemd: sin él no arrancan ni Docker ni la copia diaria."
+    mal=1
+  fi
+  if [[ -e "$destino/.instalacion-a-medias" ]]; then
+    msg_err "En ${destino} hay una instalación que no llegó a terminar. Quítala y repite:"
+    _limpiar_a_medias >&2
+    mal=1
+  elif [[ -e "$destino" && -n "$(ls -A "$destino" 2>/dev/null)" ]]; then
+    msg_err "Ya hay algo en ${destino}. Si es FibraOS y quieres ponerlo al día, no lo reinstales:"
+    msg_err "  usa deploy/update.sh (guía de operación, sección 5). No se ha tocado nada."
+    mal=1
+  fi
+  if command -v docker >/dev/null 2>&1; then
+    if [[ "$(readlink -f "$(command -v docker)")" == *snap* ]]; then
+      msg_err "Docker está instalado con snap, y ese no puede leer ${destino}. Quítalo («snap remove docker»,"
+      msg_err "  que borra también lo que tenga dentro) y repite: el instalador pone el oficial."
+      mal=1
+    elif ! docker info >/dev/null 2>&1; then
+      msg_err "Docker está instalado pero no contesta. Mira «systemctl status docker» y repite."
+      mal=1
+    else
+      v="$(docker compose version --short 2>/dev/null)" || v=""
+      v="${v#v}"
+      if [[ -z "$v" || "${v%%.*}" == 1 || "$v" == 2.0.0* ]]; then
+        msg_err "Hace falta Docker Compose 2.0.1 o más nuevo («docker compose version» dice: ${v:-no está})."
+        msg_err "  Instala el paquete docker-compose-plugin (o docker-compose-v2 en Ubuntu) y repite."
+        mal=1
+      fi
+      if [[ ! -e "$destino/.instalacion-a-medias" ]] && {
+           docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qE '^fibraos-(api|web|db|redis|traps|https)$' \
+           || docker volume inspect fibraos_postgres_data >/dev/null 2>&1; }; then
+        msg_err "Docker ya tiene contenedores o la base de datos de otro FibraOS (volumen"
+        msg_err "  fibraos_postgres_data). Ahí pueden estar tus datos: no se toca. Si buscas recuperarlos,"
+        msg_err "  guía de operación, sección 8."
+        mal=1
+      fi
+    fi
+  fi
+  if [[ ! -e "$destino/.instalacion-a-medias" ]]; then
+    for p in 80 8000; do
+      if _puerto_ocupado "$p"; then
+        msg_err "El puerto ${p} ya lo usa otro programa («ss -ltnp 'sport = :${p}'» dice cuál). FibraOS lo necesita."
+        mal=1
+      fi
+    done
+  fi
+  libres="$(df -Pk "$(dirname "$destino")" 2>/dev/null | awk 'NR==2{print int($4/1048576)}')" || libres=""
+  if [[ -n "$libres" && "$libres" -lt 10 ]]; then
+    msg_err "Quedan ${libres} GB de disco y hacen falta 10 para instalar (20 para trabajar)."
+    mal=1
+  fi
+  [[ "$mal" -eq 0 ]] || return 1
+  # Avisos: no impiden instalar.
+  mem="$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo 2>/dev/null)" || mem=""
+  if [[ -n "$mem" && "$mem" -lt 3500 ]]; then
+    msg_info "Aviso: este servidor tiene ${mem} MB de memoria; se recomiendan 4096."
+  fi
+  if [[ "$(uname -m)" != "x86_64" ]]; then
+    msg_info "Aviso: FibraOS está probado en x86_64 y este servidor es $(uname -m)."
+  fi
+  if command -v timedatectl >/dev/null 2>&1 \
+     && [[ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" == "no" ]]; then
+    msg_info "Aviso: el reloj no está sincronizado por red, y el segundo factor depende de la hora (INSTALL.md, 6 ter)."
+  fi
+  return 0
+}
+# ── fin de la comprobación del servidor Linux
+
 CREATED_CTID=""
+DIRECTO_EMPEZADO=0
 SUCCESS=0
 cleanup_on_exit() {
   local code=$?
@@ -175,6 +285,11 @@ cleanup_on_exit() {
     pct stop "$CREATED_CTID" &>/dev/null || true
     pct destroy "$CREATED_CTID" &>/dev/null || true
     msg_ok "Contenedor $CREATED_CTID eliminado. Corrige el problema y reintenta."
+  elif [[ "$SUCCESS" -ne 1 && "$DIRECTO_EMPEZADO" -eq 1 ]]; then
+    # En el servidor de alguien no se borra nada solo: se dice qué quedó y cómo quitarlo.
+    msg_err "La instalación no llegó a terminar. Corrige el problema de arriba, quita lo que quedó"
+    msg_err "a medias con estas órdenes y repite (Docker se queda instalado, no molesta):"
+    _limpiar_a_medias >&2
   fi
   exit "$code"
 }
@@ -182,13 +297,29 @@ trap cleanup_on_exit EXIT
 
 # ── Pre-flight ────────────────────────────────────────────────────────────────
 line
-echo -e " ${GN}FibraOS — Instalador Proxmox VE (LXC)${CL}"
+echo -e " ${GN}FibraOS — Instalador${CL}"
 line
-[[ $EUID -eq 0 ]]            || { msg_err "Ejecuta como root en el host Proxmox."; exit 1; }
-command -v pct   >/dev/null  || { msg_err "No es un host Proxmox VE (falta 'pct')."; exit 1; }
-command -v pvesh >/dev/null  || { msg_err "No es un host Proxmox VE (falta 'pvesh')."; exit 1; }
-command -v pveam >/dev/null  || { msg_err "No es un host Proxmox VE (falta 'pveam')."; exit 1; }
+[[ $EUID -eq 0 ]] || { msg_err "Hay que ser root. Repite la misma orden con «sudo» delante."; exit 1; }
+if command -v pct >/dev/null || command -v pveversion >/dev/null || [[ -d /etc/pve ]]; then
+  # Es un host Proxmox: siempre en un contenedor, nunca encima del propio host.
+  MODO="lxc"
+  for _orden in pct pvesh pveam; do
+    command -v "$_orden" >/dev/null || { msg_err "Parece un host Proxmox VE pero falta '${_orden}'."; exit 1; }
+  done
+else
+  MODO="directo"
+  msg_info "Esto no es un host Proxmox: FibraOS se instala en ESTE servidor. Comprobando…"
+  command -v curl >/dev/null || { msg_err "Falta curl: apt-get install -y curl"; exit 1; }
+  _comprobar_linux /etc/os-release "$DESTINO" /run/systemd/system || {
+    msg_err "No se ha instalado ni cambiado nada."; exit 1; }
+  msg_ok "Servidor válido. Se instalará Docker (si falta) y FibraOS en ${DESTINO}, en el puerto 80."
+  if [[ -t 0 ]]; then
+    read -rp " $(echo -e "${YW}▶${CL}") ¿Seguir? [S/n]: " _confirm
+    [[ ! "$_confirm" =~ ^[nN] ]] || { msg_info "No se ha instalado nada."; exit 0; }
+  fi
+fi
 
+if [[ "$MODO" == "lxc" ]]; then   # ── solo en Proxmox ──
 # ── Detectar versión de Proxmox VE ───────────────────────────────────────────
 PVE_MAJOR="$(pveversion 2>/dev/null | grep -oP 'pve-manager/\K[0-9]+' | head -1 || echo 0)"
 msg_info "Proxmox VE detectado: versión mayor ${PVE_MAJOR}"
@@ -234,6 +365,9 @@ lxc.mount.auto: \"proc:rw sys:rw\""
     fi
     ;;
 esac
+else
+  USE_FUSE_OVERLAYFS="no"
+fi   # ── fin de «solo en Proxmox» ──
 
 # ── Token GitHub ──────────────────────────────────────────────────────────────
 if [[ -z "$FIBRAOS_TOKEN" ]]; then
@@ -288,7 +422,9 @@ _hay_tty=0; [[ -t 0 ]] && _hay_tty=1
 _datos_del_isp "$_hay_tty" || exit 1
 msg_ok "ISP: ${ISP_NAME} (${ISP_SLUG})  ·  administrador: ${ADMIN_EMAIL}"
 
-[[ -n "$ADMIN_PASSWORD" ]] || ADMIN_PASSWORD="$(openssl rand -base64 12 | tr -d '/+=' | cut -c1-14)"
+[[ -n "$ADMIN_PASSWORD" ]] || ADMIN_PASSWORD="$(head -c 24 /dev/urandom | base64 -w0 | tr -d '/+=' | cut -c1-14)"
+
+if [[ "$MODO" == "lxc" ]]; then   # ── solo en Proxmox: crear el contenedor ──
 [[ -n "$CTID" ]] || CTID="$(pvesh get /cluster/nextid)"
 
 # ── Red del contenedor ────────────────────────────────────────────────────────
@@ -383,8 +519,13 @@ else
   fi
   msg_ok "IP del contenedor: $IP"
 fi
+else
+  # La dirección con la que este servidor sale a la red (192.0.2.1 solo elige la ruta: no se le envía nada).
+  IP="$(ip -4 route get 192.0.2.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | sed -n 1p)" || IP=""
+  [[ -n "$IP" ]] || IP="$(hostname -I 2>/dev/null | awk '{print $1}')" || IP=""
+fi   # ── fin de «solo en Proxmox» ──
 
-# ── Script de aprovisionamiento dentro del contenedor ────────────────────────
+# ── Script de aprovisionamiento (dentro del contenedor, o en este servidor) ──
 # 🔴 El script NO lleva ningún dato dentro: es texto fijo. Antes se le pegaban el nombre
 # del ISP, el email y la contraseña sustituyendo marcas en el texto, y una contraseña con
 # `"`, `$`, `` ` `` o `\` rompía las comillas del script generado (y en bash 5.2, un `&`
@@ -400,31 +541,49 @@ _campo() { local l=""; IFS= read -r l || true; printf '%s' "$l" | base64 -d; }
 FIBRAOS_TOKEN="$(_campo)"; REPO="$(_campo)"; TARBALL_REF="$(_campo)"; VERSION_CORTA="$(_campo)"
 USE_FUSE_OVERLAYFS="$(_campo)"
 ISP_NAME="$(_campo)"; ISP_SLUG="$(_campo)"; ADMIN_EMAIL="$(_campo)"; ADMIN_PASSWORD="$(_campo)"
-ADMIN_NAME="$(_campo)"
+ADMIN_NAME="$(_campo)"; MODO="$(_campo)"
 [[ -n "$FIBRAOS_TOKEN" && -n "$REPO" && -n "$TARBALL_REF" && -n "$ADMIN_PASSWORD" ]] || {
-  echo "[CT] No llegaron los datos de la instalación por la entrada estándar."; exit 1; }
-export DEBIAN_FRONTEND=noninteractive
+  echo "[FibraOS] No llegaron los datos de la instalación por la entrada estándar."; exit 1; }
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
+# Un servidor recién encendido suele estar actualizándose solo: se espera a que apt quede
+# libre en vez de fallar. Por fichero, para que valga también en el instalador de Docker.
+APT_CONFIG="$(mktemp)"; export APT_CONFIG
+echo 'DPkg::Lock::Timeout "600";' > "$APT_CONFIG"
+_tgz="$(mktemp)"
+trap 'rm -f "$APT_CONFIG" "$_tgz"' EXIT
+if [[ "$MODO" == "directo" ]]; then
+  # Marca de «sin terminar»: la próxima vez el instalador sabrá que esto no es un FibraOS en uso.
+  mkdir -p /opt/fibraos
+  : > /opt/fibraos/.instalacion-a-medias
+fi
 
-echo "[CT] Instalando dependencias base…"
-apt-get update -qq
-# Generar locales para evitar warnings de perl/apt
-apt-get install -y -qq locales ca-certificates curl gnupg openssl tar >/dev/null
-echo "en_US.UTF-8 UTF-8" > /etc/locale.gen
-locale-gen >/dev/null 2>&1 || true
-export LANG=en_US.UTF-8
+echo "[FibraOS] Instalando dependencias base…"
+for _i in 1 2 3 4 5 6; do   # la lista de paquetes tiene su propio candado, que no espera
+  apt-get update -qq && break
+  [[ "$_i" -lt 6 ]] || { echo "[FibraOS] apt-get update no funciona: mira el error de arriba."; exit 1; }
+  sleep 20
+done
+apt-get install -y -qq ca-certificates curl gnupg openssl tar >/dev/null
+if [[ "$MODO" != "directo" ]]; then
+  # Generar locales para evitar warnings de perl/apt. En el servidor de alguien, los suyos no se tocan.
+  apt-get install -y -qq locales >/dev/null
+  echo "en_US.UTF-8 UTF-8" > /etc/locale.gen
+  locale-gen >/dev/null 2>&1 || true
+  export LANG=en_US.UTF-8
+fi
 
 if [[ "$USE_FUSE_OVERLAYFS" == "yes" ]]; then
-  echo "[CT] Instalando fuse-overlayfs (PVE 8)…"
+  echo "[FibraOS] Instalando fuse-overlayfs (PVE 8)…"
   apt-get install -y -qq fuse-overlayfs >/dev/null
 fi
 
-echo "[CT] Instalando Docker…"
+echo "[FibraOS] Instalando Docker…"
 if ! command -v docker >/dev/null; then
   curl -fsSL https://get.docker.com | sh >/dev/null
 fi
 
 if [[ "$USE_FUSE_OVERLAYFS" == "yes" ]]; then
-  echo "[CT] Configurando Docker storage driver: fuse-overlayfs (PVE 8)…"
+  echo "[FibraOS] Configurando Docker storage driver: fuse-overlayfs (PVE 8)…"
   mkdir -p /etc/docker
   cat > /etc/docker/daemon.json <<'DOCKEREOF'
 {
@@ -435,13 +594,13 @@ fi
 
 systemctl enable --now docker >/dev/null 2>&1 || true
 
-echo "[CT] Descargando FibraOS…"
+echo "[FibraOS] Descargando FibraOS…"
 mkdir -p /opt/fibraos
 curl -fsSL -H "Authorization: Bearer ${FIBRAOS_TOKEN}" \
      -H "Accept: application/vnd.github+json" \
-     "https://api.github.com/repos/${REPO}/tarball/${TARBALL_REF}" -o /tmp/fibraos.tgz
-tar xzf /tmp/fibraos.tgz -C /opt/fibraos --strip-components=1
-rm -f /tmp/fibraos.tgz
+     "https://api.github.com/repos/${REPO}/tarball/${TARBALL_REF}" -o "$_tgz"
+tar xzf "$_tgz" -C /opt/fibraos --strip-components=1
+rm -f "$_tgz"
 unset FIBRAOS_TOKEN
 cd /opt/fibraos
 # Misma forma que la escribe update.sh (8 caracteres del SHA y salto de línea), y ANTES del
@@ -450,7 +609,7 @@ if [[ -n "$VERSION_CORTA" ]]; then
   printf '%s\n' "$VERSION_CORTA" > .fibraos-version
 fi
 
-echo "[CT] Generando .env…"
+echo "[FibraOS] Generando .env…"
 PGPASS="$(openssl rand -hex 16)"
 SECRET="$(openssl rand -hex 32)"
 JWT_KEY="$(openssl rand -hex 32)"
@@ -477,23 +636,23 @@ unset PGPASS SECRET JWT_KEY _linea
 ( umask 077
   printf 'TRAPS_KEY=%s\nTRAPS_DB_PASSWORD=%s\n' "$(openssl rand -hex 32)" \
     "$(openssl rand -hex 24)" > .env.traps )
-[[ -s .env.traps ]] || { echo "[CT] No se pudo crear .env.traps"; exit 1; }
+[[ -s .env.traps ]] || { echo "[FibraOS] No se pudo crear .env.traps"; exit 1; }
 
-echo "[CT] Levantando el stack (docker compose build)…"
+echo "[FibraOS] Levantando el stack (docker compose build)…"
 docker compose -f docker-compose.prod.yml up -d --build
 
-echo "[CT] Esperando a que la API responda…"
+echo "[FibraOS] Esperando a que la API responda…"
 for _ in $(seq 1 60); do
   curl -sf http://localhost/api/health >/dev/null 2>&1 && break
   sleep 3
 done
 curl -sf http://localhost/api/health >/dev/null 2>&1 || {
-  echo "[CT] La API no respondió a tiempo"
+  echo "[FibraOS] La API no respondió a tiempo"
   docker compose -f docker-compose.prod.yml ps
   exit 1
 }
 
-echo "[CT] Creando el ISP y su usuario administrador…"
+echo "[FibraOS] Creando el ISP y su usuario administrador…"
 # La contraseña entra por la entrada estándar de bootstrap_isp.py (`printf` es interno de
 # bash: no crea proceso, no sale en `ps`). --falla-si-existe: si ese email ya tuviera
 # usuario, su contraseña NO sería la que se va a enseñar al final.
@@ -509,7 +668,7 @@ else
   # Una versión de FibraOS anterior (REF=…) trae un bootstrap_isp.py sin entrada estándar:
   # la contraseña va como argumento (bien entrecomillada, pero visible en `ps` mientras
   # dura). En un contenedor recién creado ese email no puede existir todavía.
-  echo "[CT] Esta versión de FibraOS no acepta la contraseña por la entrada estándar: va como argumento."
+  echo "[FibraOS] Esta versión de FibraOS no acepta la contraseña por la entrada estándar: va como argumento."
   docker compose -f docker-compose.prod.yml exec -T api \
     python scripts/bootstrap_isp.py \
       --isp-name "$ISP_NAME" --slug "$ISP_SLUG" \
@@ -517,57 +676,70 @@ else
       --admin-password "$ADMIN_PASSWORD" </dev/null || _rc=$?
 fi
 unset ADMIN_PASSWORD
+rm -f .instalacion-a-medias   # el stack está arriba y sano: desde aquí ya es una instalación
 if [[ "$_rc" -ne 0 ]]; then
-  echo "[CT] bootstrap_isp.py falló (código ${_rc}): no se creó el administrador."
+  echo "[FibraOS] bootstrap_isp.py falló (código ${_rc}): no se creó el administrador."
   exit 42
 fi
 
 # Copia diaria de la base: se programa ya, ENCENDIDA y sin destino (el destino lo elige el
 # ISP: su NAS o su disco). Cada noche sin destino queda registrado que no hubo copia, en
 # vez de no decir nada. Un fallo aquí no tumba la instalación: se avisa.
-echo "[CT] Programando la copia diaria de la base (falta elegir el destino)…"
+echo "[FibraOS] Programando la copia diaria de la base (falta elegir el destino)…"
 if [[ -f deploy/copias.sh ]]; then
   APP_DIR=/opt/fibraos bash deploy/copias.sh --instalar \
-    || echo "[CT] AVISO: no pude programar la copia diaria; luego: bash /opt/fibraos/deploy/copias.sh --instalar"
+    || echo "[FibraOS] AVISO: no pude programar la copia diaria; luego: bash /opt/fibraos/deploy/copias.sh --instalar"
 fi
 
-echo "[CT] OK"
+echo "[FibraOS] OK"
 PROVISION_EOF
 
-msg_info "Aprovisionando FibraOS dentro del contenedor (PVE ${PVE_MAJOR})…"
-printf '%s' "$PROVISION" | pct exec "$CTID" -- bash -c 'cat > /root/fibraos-provision.sh'
 PROV_RC=0
+if [[ "$MODO" == "lxc" ]]; then
+  msg_info "Aprovisionando FibraOS dentro del contenedor (PVE ${PVE_MAJOR})…"
+  printf '%s' "$PROVISION" | pct exec "$CTID" -- bash -c 'cat > /root/fibraos-provision.sh'
+  _aprovisionar() { pct exec "$CTID" -- bash /root/fibraos-provision.sh; }
+else
+  msg_info "Instalando FibraOS en este servidor (tarda entre 5 y 15 minutos)…"
+  DIRECTO_EMPEZADO=1
+  _aprovisionar() { bash -c "$PROVISION"; }   # texto fijo: en `ps` no se ve ningún dato
+fi
 { _linea_b64 "$FIBRAOS_TOKEN"; _linea_b64 "$REPO"; _linea_b64 "$TARBALL_REF"
   _linea_b64 "$VERSION_CORTA"; _linea_b64 "$USE_FUSE_OVERLAYFS"
   _linea_b64 "$ISP_NAME"; _linea_b64 "$ISP_SLUG"; _linea_b64 "$ADMIN_EMAIL"
   _linea_b64 "$ADMIN_PASSWORD"; _linea_b64 "$ADMIN_NAME"
-} | pct exec "$CTID" -- bash /root/fibraos-provision.sh || PROV_RC=$?
-pct exec "$CTID" -- rm -f /root/fibraos-provision.sh 2>/dev/null || true
+  _linea_b64 "$MODO"
+} | _aprovisionar || PROV_RC=$?
+[[ "$MODO" != "lxc" ]] || pct exec "$CTID" -- rm -f /root/fibraos-provision.sh 2>/dev/null || true
 
 if [[ "$PROV_RC" -eq 42 ]]; then
   # El stack está arriba y sano; lo que falta es el administrador. Se CONSERVA el
   # contenedor (destruirlo se llevaría el diagnóstico) y no se enseña ninguna credencial:
   # no hay ninguna que sirva.
   CREATED_CTID=""
+  DIRECTO_EMPEZADO=0
+  if [[ "$MODO" == "lxc" ]]; then _donde="el contenedor ${CTID}"; else _donde="este servidor"; fi
   line
-  msg_err "FibraOS se instaló y arranca en el contenedor ${CTID}, pero NO se pudo crear el"
+  msg_err "FibraOS se instaló y arranca en ${_donde}, pero NO se pudo crear el"
   msg_err "usuario administrador: ahora mismo NO hay ningún usuario con el que entrar."
   msg_err "El motivo está justo encima («bootstrap_isp.py falló…» y la línea ERROR anterior)."
   echo
   printf '%s\n' \
-    "  Para crearlo a mano (la contraseña se teclea sin verse y no queda en el historial):" \
-    "    pct enter ${CTID}" \
+    "  Para crearlo a mano (la contraseña se teclea sin verse y no queda en el historial):"
+  [[ "$MODO" != "lxc" ]] || printf '%s\n' "    pct enter ${CTID}"
+  printf '%s\n' \
     "    cd /opt/fibraos && read -rsp 'Contraseña (8+): ' C && echo && \\" \
     "      printf '%s\\n' \"\$C\" | docker compose -f docker-compose.prod.yml exec -T api \\" \
     "      python scripts/bootstrap_isp.py --isp-name $(printf '%q' "$ISP_NAME") --slug ${ISP_SLUG} \\" \
-    "        --admin-email admin@tu-isp.example --admin-password-stdin; unset C" \
+    "        --admin-email admin@tu-isp.example --admin-password-stdin; unset C"
+  [[ "$MODO" != "lxc" ]] || printf '%s\n' \
     "" \
     "  O descarta este contenedor y vuelve a lanzar el instalador:" \
     "    pct stop ${CTID} && pct destroy ${CTID}"
   line
   exit 1
 elif [[ "$PROV_RC" -ne 0 ]]; then
-  msg_err "El aprovisionamiento dentro del contenedor falló (código ${PROV_RC})."
+  msg_err "La instalación falló (código ${PROV_RC})."
   exit "$PROV_RC"
 fi
 msg_ok "FibraOS aprovisionado."
@@ -575,27 +747,33 @@ msg_ok "FibraOS aprovisionado."
 # ── Resumen ───────────────────────────────────────────────────────────────────
 SUCCESS=1
 line
-msg_ok "FibraOS instalado en el contenedor ${CTID} (Proxmox VE ${PVE_MAJOR})."
+if [[ "$MODO" == "lxc" ]]; then
+  msg_ok "FibraOS instalado en el contenedor ${CTID} (Proxmox VE ${PVE_MAJOR})."
+  _entrar="pct exec ${CTID} -- "; _del_ct="  (dentro del CT)"
+else
+  msg_ok "FibraOS instalado en este servidor."
+  _entrar=""; _del_ct=""
+fi
 line
-echo -e "  ${BL}URL:${CL}          http://${IP}/"
+echo -e "  ${BL}URL:${CL}          http://${IP:-IP-DE-ESTE-SERVIDOR}/"
 echo -e "  ${BL}Admin:${CL}        ${ADMIN_EMAIL}"
 echo -e "  ${BL}Password:${CL}     ${ADMIN_PASSWORD}"
 echo -e "  ${BL}ISP:${CL}          ${ISP_NAME} (${ISP_SLUG})"
 echo -e "  ${BL}Versión:${CL}      ${VERSION_CORTA:-desconocida}"
 echo
-echo -e "  ${BL}.env:${CL}         /opt/fibraos/.env  (dentro del CT)"
-echo -e "  ${BL}Logs:${CL}         pct exec ${CTID} -- docker compose -f /opt/fibraos/docker-compose.prod.yml logs -f api"
-echo -e "  ${BL}LXC config:${CL}   /etc/pve/lxc/${CTID}.conf"
+echo -e "  ${BL}.env:${CL}         /opt/fibraos/.env${_del_ct}"
+echo -e "  ${BL}Logs:${CL}         ${_entrar}docker compose -f /opt/fibraos/docker-compose.prod.yml logs -f api"
+[[ "$MODO" != "lxc" ]] || echo -e "  ${BL}LXC config:${CL}   /etc/pve/lxc/${CTID}.conf"
 echo
-echo -e "  ${YW}Nota:${CL} para datos reales el contenedor debe alcanzar las OLTs/MikroTik"
+echo -e "  ${YW}Nota:${CL} para datos reales este FibraOS debe alcanzar las OLTs/MikroTik"
 echo -e "        del ISP (LAN directa o WireGuard). Para probar la UI no hace falta."
 echo -e "  ${YW}HTTPS:${CL} opcional. Si entras desde fuera de tu red: INSTALL.md, sección 6."
 echo
 echo -e "  ${YW}Primer acceso:${CL} los administradores deben usar segundo factor. Al entrar"
 echo -e "        por primera vez, FibraOS pedirá configurar una app de autenticación"
 echo -e "        (Google Authenticator, Aegis…) y dará 10 códigos de respaldo: guárdalos."
-echo -e "  ${YW}Reloj:${CL} los códigos dependen de la hora. En un LXC la pone este host:"
-echo -e "        sincronízalo por NTP (${BL}timedatectl${CL} → «System clock synchronized: yes»)."
+echo -e "  ${YW}Reloj:${CL} los códigos dependen de la hora de este servidor:"
+echo -e "        sincronízala por NTP (${BL}timedatectl${CL} → «System clock synchronized: yes»)."
 echo
 echo -e "  ${RD}Copias:${CL} la copia diaria de la base está programada, pero SIN DESTINO: hasta"
 echo -e "        que elijas dónde van (un NAS o un disco, fuera de este servidor) NO se hace"
