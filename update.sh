@@ -280,7 +280,7 @@ _guardar_log_api() {
     fichero="$BACKUP_DIR/api-log-fallo.txt"
     if ( umask 077 && printf '%s\n' "$log" > "$fichero" ) 2>/dev/null; then
       chmod 600 "$fichero" 2>/dev/null
-      msg_info "Registro guardado en $fichero  (mándanos ese fichero si nos pides ayuda)"
+      msg_info "Registro guardado en $fichero  (lleva direcciones y nombres de equipos: léelo antes de mandárnoslo)"
     fi
   fi
   return 0
@@ -885,10 +885,11 @@ FIBRAOS_TOKEN="${FIBRAOS_TOKEN//[$' \t\r\n']/}"
 # (000 = no hubo respuesta).
 _gh_get() {   # $1 = URL, $2 = fichero de salida
   local code=""
+  # El token no va como argumento (`-H @fichero`): cualquier usuario lo leería con `ps`.
   # Ojo: cuando curl falla del todo YA imprime «000» por el -w, así que un
   # `|| echo 000` de más devolvía «000000» y el mensaje salía como código raro.
   code="$(curl -sSL -o "$2" -D "$2.cab" -w '%{http_code}' \
-               -H "Authorization: Bearer ${FIBRAOS_TOKEN}" \
+               -H @<(printf 'Authorization: Bearer %s\n' "$FIBRAOS_TOKEN") \
                -H "Accept: application/vnd.github+json" \
                "$1" 2>/dev/null)" || true
   printf '%s' "${code:-000}"

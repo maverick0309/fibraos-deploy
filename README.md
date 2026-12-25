@@ -13,6 +13,9 @@ La misma orden vale en los dos sitios, y ella sola reconoce dónde está:
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/maverick0309/fibraos-deploy/main/install.sh)"
 ```
 
+Pide el token y los datos de tu ISP. **No escribas el token ni una contraseña detrás de `sudo`:** los verían los demás usuarios del
+servidor. Para instalar con un script, déjalos cada uno en un fichero que solo lea root y pasa `FIBRAOS_TOKEN_FILE` y `ADMIN_PASSWORD_FILE`.
+
 ## Actualizar
 
 En el servidor de FibraOS (o dentro de su contenedor), como root:

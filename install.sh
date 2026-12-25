@@ -25,7 +25,9 @@
 #
 # Variables de entorno (todas opcionales salvo el token; las del contenedor y la red
 # —CTID, CT_HOSTNAME, DISK_GB…, NET_MODE…— solo cuentan en Proxmox):
-#   FIBRAOS_TOKEN   token GitHub RO (si no se pasa, se pide por prompt)
+#   FIBRAOS_TOKEN_FILE    fichero con el token GitHub RO (si no se pasa, se pide por prompt)
+#   FIBRAOS_TOKEN   lo mismo, el valor. NUNCA detrás de «sudo»: queda a la vista en `ps` y en
+#                   el registro del sistema
 #   REPO            repo privado (def: maverick0309/fibra-os)
 #   REF             rama/tag (def: main)
 #   CTID            id del contenedor (def: siguiente libre)
@@ -39,8 +41,11 @@
 #   ADMIN_EMAIL     email del administrador, con el que entras (si vacío y hay TTY,
 #                   se pregunta; def: admin@<slug>.local)
 #   ISP_SLUG        identificador corto del ISP (def: sale del nombre)
-#   ADMIN_PASSWORD  contraseña del admin, 8+ caracteres (def: una aleatoria)
+#   ADMIN_PASSWORD_FILE   fichero con la contraseña del admin, 8+ caracteres (def: una aleatoria)
+#   ADMIN_PASSWORD  lo mismo, el valor (tampoco detrás de «sudo»)
 #   ADMIN_NAME      nombre visible del admin (def: Admin)
+#   ACEPTO_HTTP_PUBLICO=si   sin terminal y en un servidor con dirección pública: confirma
+#                   que sabes que el panel queda sin cifrar en el puerto 80
 #
 # Nada de esto puede contener saltos de línea. Comillas, $, `, \ y & sí valen: los datos
 # viajan al contenedor por la entrada estándar, nunca dentro del texto de un script, y la
@@ -70,6 +75,8 @@ ADMIN_EMAIL="${ADMIN_EMAIL:-}"
 ADMIN_NAME="${ADMIN_NAME:-Admin}"
 ADMIN_PASSWORD="${ADMIN_PASSWORD:-}"
 FIBRAOS_TOKEN="${FIBRAOS_TOKEN:-}"
+FIBRAOS_TOKEN_FILE="${FIBRAOS_TOKEN_FILE:-}"
+ADMIN_PASSWORD_FILE="${ADMIN_PASSWORD_FILE:-}"
 CTID="${CTID:-}"
 MODO=""                     # lxc | directo: lo decide lo que hay en la máquina, no el usuario
 DESTINO="/opt/fibraos"      # fijo: es donde lo buscan update.sh, las copias y el resto
@@ -273,7 +280,44 @@ _comprobar_linux() {
   fi
   return 0
 }
+
+# Las direcciones públicas que tiene PUESTAS este servidor, una por línea. Nada no quiere decir que
+# no se vea desde internet: en muchas nubes la máquina solo conoce su dirección privada.
+_ips_publicas() {
+  local ip a b
+  for ip in $(hostname -I 2>/dev/null || true); do
+    # IPv6 global (2000::/3): Docker también publica el puerto ahí.
+    if [[ "$ip" =~ ^[23][0-9a-fA-F]{3}: ]]; then printf '%s\n' "$ip"; continue; fi
+    [[ "$ip" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+\.[0-9]+$ ]] || continue
+    a="${BASH_REMATCH[1]}"; b="${BASH_REMATCH[2]}"
+    case "$a" in 0|10|127) continue ;; esac
+    if (( (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168) || (a == 169 && b == 254) \
+          || (a == 100 && b >= 64 && b <= 127) || a >= 224 )); then continue; fi
+    printf '%s\n' "$ip"
+  done
+}
+# _leer_secreto <VARIABLE>: si viene <VARIABLE>_FILE, deja en VARIABLE la primera línea del fichero.
+# Un secreto escrito en la orden, detrás de «sudo», lo lee cualquiera con `ps` y queda en auth.log.
+_leer_secreto() {
+  local var="$1" fichero_var="$1_FILE" fichero valor=""
+  fichero="${!fichero_var:-}"
+  [[ -n "$fichero" ]] || return 0
+  if [[ -n "${!var:-}" ]]; then
+    msg_err "Has puesto ${var} y ${fichero_var}: deja solo uno."; return 1
+  fi
+  if [[ -d "$fichero" || ! -r "$fichero" ]]; then
+    msg_err "${fichero_var}: no puedo leer el fichero ${fichero}."; return 1
+  fi
+  IFS= read -r valor < "$fichero" || true
+  valor="${valor%$'\r'}"
+  [[ -n "$valor" ]] || { msg_err "${fichero_var}: la primera línea de ${fichero} está vacía."; return 1; }
+  printf -v "$var" '%s' "$valor"
+}
 # ── fin de la comprobación del servidor Linux
+
+# El token, por un descriptor (`curl -H @fichero`) y nunca como argumento: los argumentos de un
+# proceso los lee cualquier usuario del servidor con `ps`.
+_cabecera_token() { printf 'Authorization: Bearer %s\n' "$FIBRAOS_TOKEN"; }
 
 CREATED_CTID=""
 DIRECTO_EMPEZADO=0
@@ -299,7 +343,14 @@ trap cleanup_on_exit EXIT
 line
 echo -e " ${GN}FibraOS — Instalador${CL}"
 line
-[[ $EUID -eq 0 ]] || { msg_err "Hay que ser root. Repite la misma orden con «sudo» delante."; exit 1; }
+[[ $EUID -eq 0 ]] || {
+  msg_err "Hay que ser root. Repite la misma orden con «sudo» delante."
+  msg_err "No pongas el token ni la contraseña en la orden de «sudo»: los verían los demás usuarios"
+  msg_err "del servidor. Déjalos en un fichero y usa FIBRAOS_TOKEN_FILE y ADMIN_PASSWORD_FILE."
+  exit 1
+}
+_leer_secreto FIBRAOS_TOKEN || exit 1
+_leer_secreto ADMIN_PASSWORD || exit 1
 if command -v pct >/dev/null || command -v pveversion >/dev/null || [[ -d /etc/pve ]]; then
   # Es un host Proxmox: siempre en un contenedor, nunca encima del propio host.
   MODO="lxc"
@@ -313,9 +364,29 @@ else
   _comprobar_linux /etc/os-release "$DESTINO" /run/systemd/system || {
     msg_err "No se ha instalado ni cambiado nada."; exit 1; }
   msg_ok "Servidor válido. Se instalará Docker (si falta) y FibraOS en ${DESTINO}, en el puerto 80."
-  if [[ -t 0 ]]; then
-    read -rp " $(echo -e "${YW}▶${CL}") ¿Seguir? [S/n]: " _confirm
-    [[ ! "$_confirm" =~ ^[nN] ]] || { msg_info "No se ha instalado nada."; exit 0; }
+  _publicas="$(_ips_publicas)"
+  if [[ -n "$_publicas" ]]; then
+    msg_err "AVISO: este servidor tiene una dirección pública (${_publicas//$'\n'/, })."
+    msg_err "El panel quedará a la vista de todo internet y SIN CIFRAR (http, puerto 80): quien esté"
+    msg_err "en el camino puede leer la contraseña al entrar. Antes de entrar por primera vez:"
+    msg_err "  · cierra el puerto 80 a internet en el cortafuegos de tu proveedor y entra por VPN;"
+    msg_err "    «ufw» NO sirve para esto: Docker publica el puerto por delante de él, o"
+    msg_err "  · enciende HTTPS y entra solo por https:// (INSTALL.md, sección 6)."
+    if [[ -t 0 ]]; then
+      read -rp " $(echo -e "${YW}▶${CL}") ¿Instalar aquí de todos modos? [s/N]: " _confirm
+      [[ "$_confirm" =~ ^[sS] ]] || { msg_info "No se ha instalado nada."; exit 0; }
+    elif [[ "${ACEPTO_HTTP_PUBLICO:-}" != "si" ]]; then
+      msg_err "Sin terminal no puedo preguntarte: si estás de acuerdo, repite con ACEPTO_HTTP_PUBLICO=si."
+      msg_err "No se ha instalado ni cambiado nada."
+      exit 1
+    fi
+  else
+    msg_info "Si es una máquina en la nube puede verse desde internet aunque su dirección sea privada:"
+    msg_info "compruébalo en su cortafuegos. El panel va sin cifrar hasta encender HTTPS (INSTALL.md, 6)."
+    if [[ -t 0 ]]; then
+      read -rp " $(echo -e "${YW}▶${CL}") ¿Seguir? [S/n]: " _confirm
+      [[ ! "$_confirm" =~ ^[nN] ]] || { msg_info "No se ha instalado nada."; exit 0; }
+    fi
   fi
 fi
 
@@ -380,7 +451,7 @@ fi
 
 msg_info "Validando el token contra $REPO…"
 http=$(curl -s -o /dev/null -w '%{http_code}' \
-  -H "Authorization: Bearer ${FIBRAOS_TOKEN}" \
+  -H @<(_cabecera_token) \
   -H "Accept: application/vnd.github+json" \
   "https://api.github.com/repos/${REPO}") || true
 if [[ "$http" != "200" ]]; then
@@ -397,7 +468,7 @@ msg_ok "Token válido."
 NEW_SHA=""
 _api_tmp="$(mktemp)"
 _http_sha="$(curl -sS -o "$_api_tmp" -w '%{http_code}' \
-  -H "Authorization: Bearer ${FIBRAOS_TOKEN}" \
+  -H @<(_cabecera_token) \
   -H "Accept: application/vnd.github+json" \
   "https://api.github.com/repos/${REPO}/commits/${REF}" 2>/dev/null)" || true
 if [[ "$_http_sha" == "200" ]]; then
@@ -422,6 +493,8 @@ _hay_tty=0; [[ -t 0 ]] && _hay_tty=1
 _datos_del_isp "$_hay_tty" || exit 1
 msg_ok "ISP: ${ISP_NAME} (${ISP_SLUG})  ·  administrador: ${ADMIN_EMAIL}"
 
+CLAVE_GENERADA=0
+[[ -n "$ADMIN_PASSWORD" ]] || CLAVE_GENERADA=1
 [[ -n "$ADMIN_PASSWORD" ]] || ADMIN_PASSWORD="$(head -c 24 /dev/urandom | base64 -w0 | tr -d '/+=' | cut -c1-14)"
 
 if [[ "$MODO" == "lxc" ]]; then   # ── solo en Proxmox: crear el contenedor ──
@@ -596,13 +669,20 @@ systemctl enable --now docker >/dev/null 2>&1 || true
 
 echo "[FibraOS] Descargando FibraOS…"
 mkdir -p /opt/fibraos
-curl -fsSL -H "Authorization: Bearer ${FIBRAOS_TOKEN}" \
+# El token no va como argumento de curl: se vería en `ps`.
+curl -fsSL -H @<(printf 'Authorization: Bearer %s\n' "$FIBRAOS_TOKEN") \
      -H "Accept: application/vnd.github+json" \
      "https://api.github.com/repos/${REPO}/tarball/${TARBALL_REF}" -o "$_tgz"
 tar xzf "$_tgz" -C /opt/fibraos --strip-components=1
 rm -f "$_tgz"
 unset FIBRAOS_TOKEN
 cd /opt/fibraos
+# En un contenedor recién creado no hay nadie más que lea `ps`; en el servidor de alguien, sí.
+if [[ "$MODO" == "directo" ]] && ! grep -q -- '--admin-password-stdin' scripts/bootstrap_isp.py 2>/dev/null; then
+  echo "[FibraOS] Esa versión es demasiado antigua para instalarla directamente en un servidor:"
+  echo "[FibraOS] enseñaría la contraseña del administrador a los demás usuarios. Usa REF=main."
+  exit 1
+fi
 # Misma forma que la escribe update.sh (8 caracteres del SHA y salto de línea), y ANTES del
 # build: el `COPY . .` del Dockerfile la mete en la imagen y api/version.py la lee de ahí.
 if [[ -n "$VERSION_CORTA" ]]; then
@@ -613,9 +693,11 @@ echo "[FibraOS] Generando .env…"
 PGPASS="$(openssl rand -hex 16)"
 SECRET="$(openssl rand -hex 32)"
 JWT_KEY="$(openssl rand -hex 32)"
-# 🔴 El .env lleva SECRET_KEY y la contraseña de la base: solo lo lee root (Compose). Se cierra
-# ANTES de escribir nada en él.
-: > .env
+# 🔴 El .env lleva SECRET_KEY y la contraseña de la base: solo lo lee root (Compose). NACE cerrado:
+# con `: > .env` y el `chmod` después, otro usuario del servidor podía abrirlo en ese hueco, y
+# cerrar un fichero no se lo quita a quien ya lo tiene abierto. El `chmod` se queda por si la
+# carpeta hereda permisos (ACL).
+( umask 077; : > .env )
 chmod 600 .env
 # Con órdenes internas de bash: un `sed` llevaría las claves en sus argumentos, a la vista en `ps`.
 # Las claves, solo en su línea: un reemplazo suelto las dejaba también en `# STRIPE_SECRET_KEY=…`.
@@ -667,7 +749,8 @@ if grep -q -- '--admin-password-stdin' scripts/bootstrap_isp.py 2>/dev/null; the
 else
   # Una versión de FibraOS anterior (REF=…) trae un bootstrap_isp.py sin entrada estándar:
   # la contraseña va como argumento (bien entrecomillada, pero visible en `ps` mientras
-  # dura). En un contenedor recién creado ese email no puede existir todavía.
+  # dura). Solo en un contenedor recién creado: ahí no hay más usuarios que miren, y ese
+  # email no puede existir todavía. En el modo directo no se llega aquí (se para antes).
   echo "[FibraOS] Esta versión de FibraOS no acepta la contraseña por la entrada estándar: va como argumento."
   docker compose -f docker-compose.prod.yml exec -T api \
     python scripts/bootstrap_isp.py \
@@ -757,7 +840,17 @@ fi
 line
 echo -e "  ${BL}URL:${CL}          http://${IP:-IP-DE-ESTE-SERVIDOR}/"
 echo -e "  ${BL}Admin:${CL}        ${ADMIN_EMAIL}"
-echo -e "  ${BL}Password:${CL}     ${ADMIN_PASSWORD}"
+if [[ -t 1 ]]; then
+  # `printf %s` y no `echo -e`: una contraseña con «\n» o «\c» se enseñaría cambiada.
+  printf '  %b %s\n' "${BL}Password:${CL}    " "$ADMIN_PASSWORD"
+elif [[ "$CLAVE_GENERADA" -eq 1 ]]; then
+  # Sin terminal, la salida acaba en un registro (cloud-init, Ansible…): la contraseña, aparte.
+  _f_clave="$(umask 077; mktemp /root/fibraos-password.XXXXXX)"
+  printf '%s\n' "$ADMIN_PASSWORD" > "$_f_clave"
+  printf '  %b %s\n' "${BL}Password:${CL}    " "en ${_f_clave} (solo root). Bórralo cuando hayas entrado."
+else
+  printf '  %b %s\n' "${BL}Password:${CL}    " "la que has indicado"
+fi
 echo -e "  ${BL}ISP:${CL}          ${ISP_NAME} (${ISP_SLUG})"
 echo -e "  ${BL}Versión:${CL}      ${VERSION_CORTA:-desconocida}"
 echo
@@ -767,7 +860,12 @@ echo -e "  ${BL}Logs:${CL}         ${_entrar}docker compose -f /opt/fibraos/dock
 echo
 echo -e "  ${YW}Nota:${CL} para datos reales este FibraOS debe alcanzar las OLTs/MikroTik"
 echo -e "        del ISP (LAN directa o WireGuard). Para probar la UI no hace falta."
-echo -e "  ${YW}HTTPS:${CL} opcional. Si entras desde fuera de tu red: INSTALL.md, sección 6."
+if [[ -n "${_publicas:-}" ]]; then
+  echo -e "  ${RD}HTTPS:${CL} este servidor está en internet y el panel va SIN CIFRAR. No entres con la"
+  echo -e "        contraseña hasta encender HTTPS o cerrar el puerto 80: INSTALL.md, sección 6."
+else
+  echo -e "  ${YW}HTTPS:${CL} opcional. Si entras desde fuera de tu red: INSTALL.md, sección 6."
+fi
 echo
 echo -e "  ${YW}Primer acceso:${CL} los administradores deben usar segundo factor. Al entrar"
 echo -e "        por primera vez, FibraOS pedirá configurar una app de autenticación"
