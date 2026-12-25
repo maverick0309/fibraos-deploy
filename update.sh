@@ -1451,4 +1451,8 @@ echo -e "  ${BL}Config:${CL}      $APP_DIR/.env y .env.traps conservados (mismas
   echo -e "  ${BL}¿No te sirve?${CL} bash $APP_DIR/deploy/volver-version.sh   (ensayo: enseña qué se perdería)"
 echo -e "  ${BL}Logs:${CL}        docker compose -f $APP_DIR/$COMPOSE_FILE logs -f api"
 line
+# Otra vez y al final: el aviso de la fase 7c queda muchas pantallas arriba.
+if [[ -f "$APP_DIR/deploy/copias.sh" && -z "$(_valor_de "$APP_DIR/.env" FIBRAOS_COPIAS_DESTINO)" ]]; then
+  msg_err "AVISO: no se está haciendo la copia diaria, porque falta decir dónde: $APP_DIR/docs/GUIA-DE-OPERACION.md, sección 7."
+fi
 _avisar_caducidad_token

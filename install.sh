@@ -25,7 +25,8 @@
 #
 # Variables de entorno (todas opcionales salvo el token; las del contenedor y la red
 # —CTID, CT_HOSTNAME, DISK_GB…, NET_MODE…— solo cuentan en Proxmox):
-#   FIBRAOS_TOKEN_FILE    fichero con el token GitHub RO (si no se pasa, se pide por prompt)
+#   FIBRAOS_TOKEN_FILE    fichero con el token GitHub RO (si no se pasa, se usa
+#                   /root/.fibraos-token si existe, el mismo que lee update.sh; si no, se pide)
 #   FIBRAOS_TOKEN   lo mismo, el valor. NUNCA detrás de «sudo»: queda a la vista en `ps` y en
 #                   el registro del sistema
 #   REPO            repo privado (def: maverick0309/fibra-os)
@@ -313,6 +314,23 @@ _leer_secreto() {
   [[ -n "$valor" ]] || { msg_err "${fichero_var}: la primera línea de ${fichero} está vacía."; return 1; }
   printf -v "$var" '%s' "$valor"
 }
+
+# El token que ya está guardado en el servidor, donde lo busca update.sh. Solo si no se ha dado
+# otro, y diciéndolo: usar una credencial en silencio es usar la equivocada sin enterarse.
+TOKEN_GUARDADO_EN=""
+_token_guardado() {
+  local fichero="${TOKEN_FILE:-/root/.fibraos-token}" permisos
+  [[ -z "${FIBRAOS_TOKEN:-}" && -z "${FIBRAOS_TOKEN_FILE:-}" && -f "$fichero" && -r "$fichero" ]] || return 0
+  IFS= read -r FIBRAOS_TOKEN < "$fichero" || true
+  FIBRAOS_TOKEN="${FIBRAOS_TOKEN//[$' \t\r\n']/}"
+  [[ -n "$FIBRAOS_TOKEN" ]] || return 0
+  TOKEN_GUARDADO_EN="$fichero"
+  msg_info "Uso el token guardado en ${fichero}."
+  permisos="$(stat -c '%a' "$fichero" 2>/dev/null || echo '?')"
+  if [[ "$permisos" != "600" && "$permisos" != "400" ]]; then
+    msg_err "Aviso: ${fichero} tiene permisos ${permisos} y puede leerlo otro usuario. Ciérralo con: chmod 600 ${fichero}"
+  fi
+}
 # ── fin de la comprobación del servidor Linux
 
 # El token, por un descriptor (`curl -H @fichero`) y nunca como argumento: los argumentos de un
@@ -350,6 +368,7 @@ line
   exit 1
 }
 _leer_secreto FIBRAOS_TOKEN || exit 1
+_token_guardado
 _leer_secreto ADMIN_PASSWORD || exit 1
 if command -v pct >/dev/null || command -v pveversion >/dev/null || [[ -d /etc/pve ]]; then
   # Es un host Proxmox: siempre en un contenedor, nunca encima del propio host.
@@ -456,6 +475,7 @@ http=$(curl -s -o /dev/null -w '%{http_code}' \
   "https://api.github.com/repos/${REPO}") || true
 if [[ "$http" != "200" ]]; then
   msg_err "El token no puede leer ${REPO} (HTTP $http). Verifica scope Contents:Read."
+  [[ -z "$TOKEN_GUARDADO_EN" ]] || msg_err "Ese token estaba guardado en ${TOKEN_GUARDADO_EN}. Cámbialo ahí, o borra el fichero para que se te pida otro."
   exit 1
 fi
 msg_ok "Token válido."
