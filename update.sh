@@ -430,10 +430,9 @@ _puerto_udp_ocupado() {
   return 1
 }
 
-_quitar_avisos_de_esta_pasada() {
-  COMPOSE_PROFILES="$(printf '%s' "$PERFILES" | tr ',' '\n' | grep -vx 'avisos' \
-                      | paste -sd, - || true)"
-  export COMPOSE_PROFILES
+_quitar_de_esta_pasada() {   # $1 = perfil. Se quita de lo que quede, no de lo del .env: pueden ser dos
+  PERFILES="$(printf '%s' "$PERFILES" | tr ',' '\n' | grep -vx "$1" | paste -sd, - || true)"
+  COMPOSE_PROFILES="$PERFILES"; export COMPOSE_PROFILES
 }
 
 # 1) Con el perfil apagado no hay nada que publicar; pero si el contenedor quedó de cuando
@@ -447,6 +446,14 @@ PERFILES=""
 _preparar_perfil_avisos() {
   local trap_port nuestro estado
   PERFILES="$(_valor_env COMPOSE_PROFILES)"
+  # HTTPS (deploy/https.sh) se pone al día aparte y al final (paso 7a): si fallara aquí, desharía
+  # la actualización entera. Mientras tanto sigue en marcha el contenedor que hubiera.
+  if [[ ",${PERFILES}," == *",https,"* ]]; then
+    _quitar_de_esta_pasada https
+  elif [[ -n "$(docker ps -aq --filter 'name=^fibraos-https$' 2>/dev/null || true)" ]]; then
+    msg_info "HTTPS está apagado: se retira el contenedor que quedaba."
+    docker compose -f "$COMPOSE_FILE" --profile https rm -sf https >/dev/null 2>&1 || true
+  fi
   if [[ ",${PERFILES}," != *",avisos,"* ]]; then
     if [[ -n "$(docker ps -aq --filter 'name=^fibraos-traps$' 2>/dev/null || true)" ]]; then
       msg_info "El perfil «avisos» está apagado: se retira el receptor de avisos que quedaba."
@@ -458,7 +465,7 @@ _preparar_perfil_avisos() {
   if [[ ! "$trap_port" =~ ^[0-9]{1,5}$ ]] || (( 10#$trap_port < 1 || 10#$trap_port > 65535 )); then
     msg_err "AVISO: FIBRAOS_TRAP_PORT=«${trap_port}» no es un puerto válido."
     msg_err "       Se actualiza SIN el receptor de avisos. Corrígelo en $APP_DIR/.env."
-    _quitar_avisos_de_esta_pasada; return 0
+    _quitar_de_esta_pasada avisos; return 0
   fi
   nuestro="$(docker ps -q --filter 'name=^fibraos-traps$' 2>/dev/null || true)"
   [[ -z "$nuestro" ]] || return 0
@@ -467,12 +474,12 @@ _preparar_perfil_avisos() {
     msg_err "AVISO: el puerto UDP ${trap_port} ya lo usa otro programa de este servidor."
     msg_err "       Se actualiza SIN el receptor de avisos (perfil «avisos»). Para usarlo,"
     msg_err "       cambia FIBRAOS_TRAP_PORT en $APP_DIR/.env y apunta tus OLTs a ese puerto."
-    _quitar_avisos_de_esta_pasada
+    _quitar_de_esta_pasada avisos
   elif [[ "$estado" -eq 2 ]]; then
     msg_err "AVISO: no puedo comprobar si el puerto UDP ${trap_port} está libre (ni «ss» ni"
     msg_err "       /proc/net/udp). Se actualiza SIN el receptor de avisos para no arriesgar"
     msg_err "       la actualización. Instala iproute2 y vuelve a lanzar esto para activarlo."
-    _quitar_avisos_de_esta_pasada
+    _quitar_de_esta_pasada avisos
   fi
   return 0
 }
@@ -643,11 +650,11 @@ _kb_base() {   # tamaño de la base según Postgres, en KB. Llamar desde $APP_DI
   return 0
 }
 
-# Imágenes que usan los contenedores de FibraOS que se CONSTRUYEN aquí (api, traps, web),
+# Imágenes que usan los contenedores de FibraOS que se CONSTRUYEN aquí (api, traps, web, https),
 # por id. Las de la base y redis vienen de Docker Hub y no se tocan nunca.
 _imagenes_fibraos() {
   local c id
-  for c in fibraos-api fibraos-traps fibraos-web; do
+  for c in fibraos-api fibraos-traps fibraos-web fibraos-https; do
     id="$(docker inspect -f '{{.Image}}' "$c" 2>/dev/null)" || id=""
     if [[ "$id" == sha256:* ]]; then printf '%s\n' "$id"; fi
   done | sort -u
@@ -1313,6 +1320,14 @@ for _d in "$APP_DIR".old.* "$APP_DIR".new.*; do
   msg_info "Queda una carpeta de una actualización que se cortó. Lleva una copia de tu .env. Si no la necesitas:"
   echo "    rm -rf $_d"
 done
+
+# ── 7a. HTTPS, si está encendido (deploy/https.sh) ──────────────────────────
+# Sin la trampa ERR: un fallo aquí se dice, pero no deshace una actualización buena.
+if [[ -f "$APP_DIR/deploy/https.sh" ]]; then
+  # shellcheck source=SCRIPTDIR/copias.sh
+  ( export APP_DIR; source "$APP_DIR/deploy/copias.sh" && _levantar_https ) \
+    || msg_err "AVISO: no pude poner HTTPS al día. Míralo con: bash $APP_DIR/deploy/https.sh --estado"
+fi
 
 # ── 7b. Imágenes que esta actualización dejó sin usar ───────────────────────
 # Después de quitar la trampa: un fallo aquí no puede deshacer una actualización buena.
