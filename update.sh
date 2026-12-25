@@ -1234,7 +1234,9 @@ msg_info "Descargando código ${NEW_SHORT}…"
 # Sin `-f` y mirando el código: si el token caducó ENTRE la consulta de arriba y esta
 # descarga —o si tiene permiso para ver el repositorio pero no para bajarlo—, lo que
 # veía el ISP era «exit 22» y ninguna pista de que el problema fuese su token.
-HTTP_CODE="$(_gh_get "https://api.github.com/repos/${REPO}/tarball/${REF}" "$TMP_PRIV/codigo.tgz")"
+# Se baja NEW_SHA y no la rama: la copia de antes tarda minutos, y si entre medias se publica
+# otra versión se instalaba esa apuntada con el número de la anterior.
+HTTP_CODE="$(_gh_get "https://api.github.com/repos/${REPO}/tarball/${NEW_SHA}" "$TMP_PRIV/codigo.tgz")"
 if [[ "$HTTP_CODE" != "200" ]]; then
   _fallo_github "$HTTP_CODE" "descargar el código"
   rm -rf "$NEW_DIR"; NEW_DIR=""
