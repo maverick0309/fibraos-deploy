@@ -453,12 +453,23 @@ fi
 echo "[CT] Generando .env…"
 PGPASS="$(openssl rand -hex 16)"
 SECRET="$(openssl rand -hex 32)"
-cp .env.prod.example .env
-# 🔴 El .env lleva SECRET_KEY y la contraseña de la base: solo lo lee root (Compose).
-# `cp` hereda los permisos del ejemplo (644), y así lo leía cualquier usuario del CT.
+JWT_KEY="$(openssl rand -hex 32)"
+# 🔴 El .env lleva SECRET_KEY y la contraseña de la base: solo lo lee root (Compose). Se cierra
+# ANTES de escribir nada en él.
+: > .env
 chmod 600 .env
-sed -i "s|CAMBIA_ESTA_PASSWORD|${PGPASS}|g" .env
-sed -i "s|SECRET_KEY=.*|SECRET_KEY=${SECRET}|" .env
+# Con órdenes internas de bash: un `sed` llevaría las claves en sus argumentos, a la vista en `ps`.
+# Las claves, solo en su línea: un reemplazo suelto las dejaba también en `# STRIPE_SECRET_KEY=…`.
+# Con REF=<versión vieja> el ejemplo no trae JWT_KEY y no pasa nada: firma SECRET_KEY.
+while IFS= read -r _linea || [[ -n "$_linea" ]]; do
+  case "$_linea" in
+    SECRET_KEY=*) _linea="SECRET_KEY=$SECRET" ;;
+    JWT_KEY=*)    _linea="JWT_KEY=$JWT_KEY" ;;
+    *)            _linea="${_linea//CAMBIA_ESTA_PASSWORD/$PGPASS}" ;;
+  esac
+  printf '%s\n' "$_linea"
+done < .env.prod.example > .env
+unset PGPASS SECRET JWT_KEY _linea
 # Secretos de los avisos (traps), aparte del .env: el receptor solo lee este fichero.
 # 🔴 Tiene que existir ANTES del `up`: docker-compose.prod.yml lo declara en forma corta
 # (la que entiende cualquier Compose v2) y sin él el arranque falla. Aunque el perfil

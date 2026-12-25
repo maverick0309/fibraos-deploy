@@ -923,6 +923,29 @@ echo -e "  ${BL}Versión actual:${CL} $CUR_VER"
 echo -e "  ${BL}Versión nueva:${CL}  ${NEW_SHORT}  (${REPO}@${REF})"
 echo
 
+# Un cambio de clave cortado a medias (deploy/cambiar-clave.sh): la base y el .env pueden tener
+# claves distintas. Arrancar la API así mandaría contraseñas ilegibles a las OLTs. Se mira ANTES
+# de cualquier camino que arranque algo (también el de «ya estás al día», que recrea la API).
+_exigir_sin_cambio_de_clave_a_medias() {
+  [[ -d "${FIBRAOS_CLAVE_DIR:-/var/lib/fibraos/cambiar-clave}/pendiente" ]] || return 0
+  msg_err "Hay un cambio de la clave del servidor a medias. Termínalo (o deshazlo) antes de actualizar:"
+  msg_err "   bash $APP_DIR/deploy/cambiar-clave.sh$([[ "$APP_DIR" == /opt/fibraos ]] || printf ' --app-dir %q' "$APP_DIR")"
+  msg_err "Tu instalación NO se ha tocado."
+  trap - ERR; exit 1
+}
+# Lo mismo con una vuelta a la versión anterior a medias (deploy/volver-version.sh): el código y la
+# base pueden ser de versiones distintas.
+_exigir_sin_vuelta_a_medias() {
+  local d="${FIBRAOS_VOLVER_DIR:-/var/lib/fibraos/volver}"
+  [[ -d "$d/pendiente" ]] || return 0
+  msg_err "Hay una vuelta a la versión anterior a medias. Termínala (--confirmar) o anúlala (--cancelar):"
+  msg_err "   bash $d/guion/volver-version.sh --confirmar$([[ "$APP_DIR" == /opt/fibraos ]] || printf ' --app-dir %q' "$APP_DIR")"
+  msg_err "Tu instalación NO se ha tocado."
+  trap - ERR; exit 1
+}
+_exigir_sin_cambio_de_clave_a_medias
+_exigir_sin_vuelta_a_medias
+
 # ── 2b. .env.traps: en TODOS los caminos, también si ya estás al día ─────────
 # Antes solo se creaba al instalar una versión nueva, y los mensajes de la API mandan a
 # lanzar update.sh para crearlo: a quien ya estaba al día, update.sh le decía «nada que
@@ -1042,6 +1065,10 @@ else
   fi
 fi
 
+# Otra vez, ya con el candado: pudo empezar mientras se consultaba GitHub.
+_exigir_sin_cambio_de_clave_a_medias
+_exigir_sin_vuelta_a_medias
+
 # ── 3. Backup (antes de tocar nada) ──────────────────────────────────────────
 # Una copia que falla se BORRA entera (también su copia del .env) y no cuenta entre las
 # que se conservan: antes quedaba una carpeta con el .env y sin base, y como la rotación
@@ -1110,6 +1137,15 @@ if [[ "$DO_BACKUP" -eq 1 ]]; then
            echo "revision_alembic=${_rev_copia:-desconocida}"
          } > "$BACKUP_DIR/version.txt" ) 2>/dev/null; then
     msg_err "AVISO: no pude escribir $BACKUP_DIR/version.txt (la copia de la base sí está)."
+  fi
+  # El código que se sustituye, para poder volver a él días después sin depender de GitHub
+  # (deploy/volver-version.sh). Sin el .env, que ya va aparte. Unos 10 MB. Si falla no se para:
+  # la base está copiada, y ese código también se puede descargar.
+  if ! ( cd "$APP_DIR" && tar czf "$BACKUP_DIR/codigo.tgz.parcial" --exclude='./.env*' \
+           --exclude='./.git' --exclude=node_modules . ) 2>/dev/null \
+     || ! mv "$BACKUP_DIR/codigo.tgz.parcial" "$BACKUP_DIR/codigo.tgz"; then
+    rm -f "$BACKUP_DIR/codigo.tgz.parcial"
+    msg_err "AVISO: no pude guardar el código actual en la copia (la base sí está copiada)."
   fi
   # Rotación: se conservan las últimas $KEEP_BACKUPS copias COMPLETAS (con volcado).
   _rotar_copias "$KEEP_BACKUPS"
@@ -1330,5 +1366,7 @@ rm -f "$NOVEDADES_TMP"
 echo -e "  ${BL}Datos:${CL}       intactos (volumen postgres_data)"
 echo -e "  ${BL}Config:${CL}      $APP_DIR/.env y .env.traps conservados (mismas SECRET_KEY y TRAPS_KEY)"
 [[ -n "$BACKUP_DIR" ]] && echo -e "  ${BL}Backup:${CL}      $BACKUP_DIR"
+[[ -f "$APP_DIR/deploy/volver-version.sh" ]] && \
+  echo -e "  ${BL}¿No te sirve?${CL} bash $APP_DIR/deploy/volver-version.sh   (ensayo: enseña qué se perdería)"
 echo -e "  ${BL}Logs:${CL}        docker compose -f $APP_DIR/$COMPOSE_FILE logs -f api"
 line
