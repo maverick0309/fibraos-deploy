@@ -106,9 +106,25 @@ _esperar_api() {
   local _i
   for _i in $(seq 1 "${1:-60}"); do
     docker compose -f "$COMPOSE_FILE" exec -T web sh -c "$_SONDA_SALUD" >/dev/null 2>&1 && return 0
+    # Con «rendirse» de $2: si la API se cae una y otra vez, esperar más solo alarga el corte.
+    [[ "${2:-}" == rendirse ]] && (( _i % 5 == 0 )) && _api_en_bucle && return 1
     sleep 3
   done
   return 1
+}
+
+# ¿La API se cae sola una y otra vez? Medido con una versión que no arranca: 14 minutos sin panel
+# antes de decir cómo volver. Hace falta que se cumplan las TRES: 90 s desde que se levantó, 5
+# reinicios de Docker (no cuentan los que hace una persona) y ninguna migración en curso. Lento no
+# es roto: una API que tarda no se reinicia. Sin dato (Docker no contesta), no es un bucle.
+_API_DESDE=""
+_api_en_bucle() {
+  local id="" n=""
+  [[ -n "$_API_DESDE" ]] && (( SECONDS - _API_DESDE >= 90 )) || return 1
+  id="$(docker compose -f "$COMPOSE_FILE" ps -a -q api 2>/dev/null | head -n 1)" || id=""
+  [[ -n "$id" ]] || return 1
+  n="$(docker inspect -f '{{.RestartCount}}' "$id" 2>/dev/null)" || n=""
+  [[ "$n" =~ ^[0-9]+$ ]] && (( n >= 5 )) && ! _migrando
 }
 
 # La revisión de Alembic de la base, o nada si no se puede leer. Hay que llamarla desde el
@@ -1285,6 +1301,7 @@ IMAGENES_ANTES="$(_imagenes_fibraos)"
 docker compose -f "$COMPOSE_FILE" build   # con el panel en marcha: es lo que más tarda
 _parar_api
 docker compose -f "$COMPOSE_FILE" up -d --build
+_API_DESDE=$SECONDS
 
 # ── 7. Health check ──────────────────────────────────────────────────────────
 msg_info "Esperando a que la API responda…"
@@ -1292,8 +1309,11 @@ OK=0
 _vueltas=0
 _prorroga=0
 while true; do
-  if _esperar_api; then
+  if _esperar_api 60 rendirse; then
     OK=1
+    break
+  elif _api_en_bucle; then
+    msg_err "La API se cae cada vez que arranca: no espero más."
     break
   elif [[ "$_vueltas" -lt 10 ]] && _migrando; then
     # Una migración larga (una base grande, un disco lento) no es un fallo. Deshacerla a los 3
