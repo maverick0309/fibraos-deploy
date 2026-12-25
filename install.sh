@@ -794,6 +794,12 @@ if [[ -f deploy/copias.sh ]]; then
     || echo "[FibraOS] AVISO: no pude programar la copia diaria; luego: bash /opt/fibraos/deploy/copias.sh --instalar"
 fi
 
+# El panel avisará cuando haya una versión nueva. Solo mira, una vez al día: nunca actualiza nada.
+if [[ -f deploy/aviso-version.sh ]]; then
+  APP_DIR=/opt/fibraos bash deploy/aviso-version.sh --instalar \
+    || echo "[FibraOS] AVISO: no pude programar el aviso de versión nueva; luego: bash /opt/fibraos/deploy/aviso-version.sh --instalar"
+fi
+
 echo "[FibraOS] OK"
 PROVISION_EOF
 

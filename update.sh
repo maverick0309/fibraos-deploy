@@ -56,8 +56,13 @@
 # ==============================================================================
 set -Eeuo pipefail
 
+# ── De dónde sale FibraOS ──
+# 🔴 deploy/aviso-version.sh (el aviso «hay una versión nueva» del panel) lee de ESTE fichero las
+# líneas REPO, REF, API_REPO y TOKEN_FILE y las funciones _gh_get y _extraer_novedades: si cambia
+# el sitio o la forma de descargar, se cambia aquí y nada más. Lo vigila tests/test_aviso_version.py.
 REPO="${REPO:-maverick0309/fibra-os}"
 REF="${REF:-main}"
+API_REPO="https://api.github.com/repos/${REPO}"
 APP_DIR="${APP_DIR:-/opt/fibraos}"
 BACKUP_ROOT="${BACKUP_ROOT:-/opt/fibraos-backups}"
 KEEP_BACKUPS="${KEEP_BACKUPS:-5}"
@@ -883,14 +888,14 @@ FIBRAOS_TOKEN="${FIBRAOS_TOKEN//[$' \t\r\n']/}"
 
 # Deja el cuerpo en $2, las cabeceras en $2.cab y devuelve el código HTTP por stdout
 # (000 = no hubo respuesta).
-_gh_get() {   # $1 = URL, $2 = fichero de salida
+_gh_get() {   # $1 = URL, $2 = fichero de salida, $3 = tipo de respuesta (opcional)
   local code=""
   # El token no va como argumento (`-H @fichero`): cualquier usuario lo leería con `ps`.
   # Ojo: cuando curl falla del todo YA imprime «000» por el -w, así que un
   # `|| echo 000` de más devolvía «000000» y el mensaje salía como código raro.
   code="$(curl -sSL -o "$2" -D "$2.cab" -w '%{http_code}' \
                -H @<(printf 'Authorization: Bearer %s\n' "$FIBRAOS_TOKEN") \
-               -H "Accept: application/vnd.github+json" \
+               -H "Accept: ${3:-application/vnd.github+json}" \
                "$1" 2>/dev/null)" || true
   printf '%s' "${code:-000}"
 }
@@ -969,7 +974,7 @@ msg_info "Consultando ${REPO}@${REF}…"
 # grep cierra la tubería al primer match y curl muere con "error 23" (SIGPIPE).
 TMP_PRIV="$(mktemp -d /tmp/fibraos.XXXXXXXXXX)"
 API_TMP="$TMP_PRIV/version.json"
-HTTP_CODE="$(_gh_get "https://api.github.com/repos/${REPO}/commits/${REF}" "$API_TMP")"
+HTTP_CODE="$(_gh_get "${API_REPO}/commits/${REF}" "$API_TMP")"
 if [[ "$HTTP_CODE" != "200" ]]; then
   _fallo_github "$HTTP_CODE" "consultar qué versión hay disponible"
   trap - ERR; exit 1
@@ -1236,7 +1241,7 @@ msg_info "Descargando código ${NEW_SHORT}…"
 # veía el ISP era «exit 22» y ninguna pista de que el problema fuese su token.
 # Se baja NEW_SHA y no la rama: la copia de antes tarda minutos, y si entre medias se publica
 # otra versión se instalaba esa apuntada con el número de la anterior.
-HTTP_CODE="$(_gh_get "https://api.github.com/repos/${REPO}/tarball/${NEW_SHA}" "$TMP_PRIV/codigo.tgz")"
+HTTP_CODE="$(_gh_get "${API_REPO}/tarball/${NEW_SHA}" "$TMP_PRIV/codigo.tgz")"
 if [[ "$HTTP_CODE" != "200" ]]; then
   _fallo_github "$HTTP_CODE" "descargar el código"
   rm -rf "$NEW_DIR"; NEW_DIR=""
@@ -1407,6 +1412,14 @@ _limpiar_imagenes_viejas "$IMAGENES_ANTES" || true
 if [[ -f "$APP_DIR/deploy/copias.sh" ]]; then
   ( export APP_DIR; bash "$APP_DIR/deploy/copias.sh" --instalar ) \
     || msg_err "No pude programar la copia diaria: lánzalo a mano con  bash $APP_DIR/deploy/copias.sh --instalar"
+fi
+
+# ── 7d. Aviso de versión nueva en el panel (deploy/aviso-version.sh) ────────
+# Mira una vez al día si hay versión nueva y lo deja escrito para el panel. No actualiza nada. Aquí
+# por lo mismo que 7c: las instalaciones que ya existían no vuelven a pasar por el instalador.
+if [[ -f "$APP_DIR/deploy/aviso-version.sh" ]]; then
+  ( export APP_DIR; bash "$APP_DIR/deploy/aviso-version.sh" --instalar ) \
+    || msg_err "No pude programar el aviso de versión nueva: bash $APP_DIR/deploy/aviso-version.sh --instalar"
 fi
 
 line
