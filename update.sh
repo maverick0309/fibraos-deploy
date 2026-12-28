@@ -1424,6 +1424,7 @@ fi
 
 line
 msg_ok "FibraOS actualizado: ${CUR_VER}  →  ${NEW_SHORT}"
+if [[ "$SECONDS" -lt 60 ]]; then echo "  Duró menos de 1 min"; else echo "  Duró $(( (SECONDS + 30) / 60 )) min"; fi
 line
 
 # ── 8. Qué ha cambiado ───────────────────────────────────────────────────────
